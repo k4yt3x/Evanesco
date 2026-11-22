@@ -1,13 +1,11 @@
 #include "mainwindow.h"
 
-#include <fcntl.h>
-#include <io.h>
-
 #include <windows.h>
 
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QCoreApplication>
 #include <QTextStream>
 
 #include "settings.h"
@@ -36,32 +34,21 @@ class Target {
         return target;
     }
 
-    bool isValid() const { return m_type != Type::Invalid; }
-
     bool performOperation(Operation operation, QString* errorMessage) const {
+        WindowHider::Options options;
+        options.hideTaskbarIcon = Settings::instance()->hideTargetTaskbarIcons();
+        options.randomizeDllFileName = Settings::instance()->randomizeDllFileName();
         switch (m_type) {
             case Type::ProcessId:
-                return operation == Operation::Hide ? WindowHider::HideProcessWindows(m_processId, errorMessage)
-                                                    : WindowHider::UnhideProcessWindows(m_processId, errorMessage);
+                return operation == Operation::Hide
+                           ? WindowHider::HideProcessWindows(m_processId, options, errorMessage)
+                           : WindowHider::UnhideProcessWindows(m_processId, options, errorMessage);
             case Type::WindowHandle:
-                return operation == Operation::Hide ? WindowHider::HideWindow(m_windowHandle, errorMessage)
-                                                    : WindowHider::UnhideWindow(m_windowHandle, errorMessage);
+                return operation == Operation::Hide ? WindowHider::HideWindow(m_windowHandle, options, errorMessage)
+                                                    : WindowHider::UnhideWindow(m_windowHandle, options, errorMessage);
             default:
-                if (errorMessage) {
-                    *errorMessage = "Invalid target";
-                }
+                *errorMessage = "Invalid target";
                 return false;
-        }
-    }
-
-    QString description() const {
-        switch (m_type) {
-            case Type::ProcessId:
-                return QString("process ID: %1").arg(m_processId);
-            case Type::WindowHandle:
-                return QString("window handle: 0x%1").arg(reinterpret_cast<quintptr>(m_windowHandle), 0, 16);
-            default:
-                return "invalid target";
         }
     }
 
@@ -80,36 +67,23 @@ class Target {
     };
 };
 
-bool executeOperation(const Target& target, Operation operation) {
-    QTextStream out(stdout);
-    QTextStream err(stderr);
-
-    if (!target.isValid()) {
-        err << "Error: Invalid target specified" << Qt::endl;
-        return false;
-    }
-
-    const char* operationName = (operation == Operation::Hide) ? "hide" : "unhide";
-    out << "Attempting to " << operationName << " window for " << target.description() << Qt::endl;
-
-    QString errorMessage;
-    bool result = target.performOperation(operation, &errorMessage);
-    if (!result) {
-        err << "Operation failed: " << errorMessage << Qt::endl;
-    } else {
-        out << "Successfully " << (operation == Operation::Hide ? "hidden" : "unhidden") << " windows for "
-            << target.description() << Qt::endl;
-    }
-
-    return result;
+static void configureApplication(QCoreApplication& app) {
+    app.setApplicationName("Evanesco");
+    app.setOrganizationName("Evanesco");
+    app.setApplicationVersion(kVersion);
 }
 
 int main(int argc, char* argv[]) {
-    QApplication app(argc, argv);
-    // app.setApplicationName("Evanesco");
-    // app.setApplicationDisplayName("Evanesco");
-    app.setOrganizationName("Evanesco");
-    app.setApplicationVersion(kVersion);
+    if (argc == 1) {
+        QApplication gui(argc, argv);
+        configureApplication(gui);
+        MainWindow window;
+        window.show();
+        return gui.exec();
+    }
+
+    QCoreApplication app(argc, argv);
+    configureApplication(app);
 
     QCommandLineParser parser;
     parser.setApplicationDescription(
@@ -122,104 +96,65 @@ int main(int argc, char* argv[]) {
         "    evanesco hide --process 1234\n"
         "    evanesco unhide --window 12AB34"
     );
-
     parser.addHelpOption();
     parser.addVersionOption();
 
-    // Define options
-    QCommandLineOption processOption(QStringList() << "p" << "process", "Target process by process ID", "processId");
-    QCommandLineOption windowOption(
-        QStringList() << "w" << "window", "Target window by handle (hexadecimal)", "windowHandle"
-    );
-
+    QCommandLineOption processOption({"p", "process"}, "Target process by process ID", "processId");
+    QCommandLineOption windowOption({"w", "window"}, "Target window by handle (hexadecimal)", "windowHandle");
     parser.addOption(processOption);
     parser.addOption(windowOption);
     parser.process(app);
 
-    QTextStream out(stdout);
     QTextStream err(stderr);
-
-    // Parse positional arguments
-    QStringList positionalArgs = parser.positionalArguments();
-    Operation operation = Operation::None;
-
-    if (!positionalArgs.isEmpty()) {
-        QString operationStr = positionalArgs.first().toLower();
-        if (operationStr == "hide") {
-            operation = Operation::Hide;
-        } else if (operationStr == "unhide") {
-            operation = Operation::Unhide;
-        } else {
-            err << "Error: Invalid operation '" << operationStr << "'. Use 'hide' or 'unhide'." << Qt::endl;
-            return 1;
-        }
-    }
-
-    // Check target options
-    bool hasProcess = parser.isSet(processOption);
-    bool hasWindow = parser.isSet(windowOption);
-
-    // Check for target options without operation
-    if (operation == Operation::None && (hasProcess || hasWindow)) {
-        err << "Warning: --process or --window options specified without operation (hide or unhide)" << Qt::endl;
-        err << "Use 'evanesco --help' for usage information" << Qt::endl;
+    const QStringList positionalArgs = parser.positionalArguments();
+    const bool hasProcess = parser.isSet(processOption);
+    const bool hasWindow = parser.isSet(windowOption);
+    if (positionalArgs.isEmpty()) {
+        err << "Specify hide or unhide before the target option, or run without arguments to open the GUI" << Qt::endl;
         return 1;
     }
 
-    if (operation != Operation::None) {
-        // CLI mode
-        if (hasProcess && hasWindow) {
-            err << "Error: Cannot specify both --process and --window options" << Qt::endl;
-            return 1;
-        }
-
-        if (!hasProcess && !hasWindow) {
-            err << "Error: Must specify either --process or --window option" << Qt::endl;
-            return 1;
-        }
-
-        // Initialize as invalid
-        Target target;
-        if (hasProcess) {
-            QString processIdStr = parser.value(processOption);
-            bool ok;
-            DWORD processId = processIdStr.toULong(&ok);
-            if (!ok || processId == 0) {
-                err << "Error: Invalid process ID '" << processIdStr << "'" << Qt::endl;
-                return 1;
-            }
-            target = Target::fromProcessId(processId);
-        } else if (hasWindow) {
-            QString windowHandleStr = parser.value(windowOption);
-            bool ok;
-            quintptr handleValue = windowHandleStr.toULongLong(&ok, 16);
-            if (!ok) {
-                err << "Error: Invalid window handle '" << windowHandleStr << "'" << Qt::endl;
-                return 1;
-            }
-            target = Target::fromWindowHandle(reinterpret_cast<HWND>(handleValue));
-        }
-
-        bool success = executeOperation(target, operation);
-
-        if (success) {
-            out << Qt::endl << "Operation completed successfully!" << Qt::endl;
-            return 0;
-        } else {
-            out << Qt::endl << "Operation failed!" << Qt::endl;
-            return 1;
-        }
-    } else {
-        // Launch GUI when no operation is specified
-        MainWindow window;
-
-        // Apply taskbar icon setting
-        Settings* settings = Settings::instance();
-        if (settings->hideTaskbarIcon()) {
-            window.setWindowFlags(window.windowFlags() | Qt::Tool);
-        }
-
-        window.show();
-        return app.exec();
+    if (positionalArgs.size() != 1) {
+        err << "Expected exactly one operation: hide or unhide" << Qt::endl;
+        return 1;
     }
+    Operation operation = Operation::None;
+    if (positionalArgs.first().compare("hide", Qt::CaseInsensitive) == 0) {
+        operation = Operation::Hide;
+    } else if (positionalArgs.first().compare("unhide", Qt::CaseInsensitive) == 0) {
+        operation = Operation::Unhide;
+    } else {
+        err << "Unknown operation: " << positionalArgs.first() << Qt::endl;
+        return 1;
+    }
+    if (hasProcess == hasWindow) {
+        err << "Specify either --process or --window, but not both" << Qt::endl;
+        return 1;
+    }
+
+    Target target;
+    if (hasProcess) {
+        bool ok = false;
+        DWORD processId = parser.value(processOption).toULong(&ok);
+        if (!ok || !processId) {
+            err << "Invalid process ID: " << parser.value(processOption) << Qt::endl;
+            return 1;
+        }
+        target = Target::fromProcessId(processId);
+    } else {
+        bool ok = false;
+        quintptr handleValue = parser.value(windowOption).toULongLong(&ok, 16);
+        if (!ok || !handleValue) {
+            err << "Invalid window handle: " << parser.value(windowOption) << Qt::endl;
+            return 1;
+        }
+        target = Target::fromWindowHandle(reinterpret_cast<HWND>(handleValue));
+    }
+
+    QString errorMessage;
+    if (!target.performOperation(operation, &errorMessage)) {
+        err << "Window operation failed: " << errorMessage << Qt::endl;
+        return 1;
+    }
+    return 0;
 }

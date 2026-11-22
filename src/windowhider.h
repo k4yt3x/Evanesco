@@ -1,7 +1,5 @@
 #pragma once
 
-#include <string>
-
 #include <windows.h>
 
 #include <QString>
@@ -10,56 +8,31 @@
 
 class WindowHider {
    public:
-    // Simplified static interface
-    static bool HideProcessWindows(DWORD processId, bool hideTaskbarIcon = false, QString* errorMessage = nullptr);
-    static bool HideWindow(HWND windowHandle, bool hideTaskbarIcon = false, QString* errorMessage = nullptr);
-    static bool UnhideProcessWindows(DWORD processId, bool hideTaskbarIcon = false, QString* errorMessage = nullptr);
-    static bool UnhideWindow(HWND windowHandle, bool hideTaskbarIcon = false, QString* errorMessage = nullptr);
-
-   private:
-    // Helper structure for window enumeration
-    struct EnumWindowsData {
-        DWORD processId;
-        HWND mainWindow;
+    struct Options {
+        bool hideTaskbarIcon = false;
+        bool randomizeDllFileName = false;
     };
 
-    // Use shared definitions
-    using OperationParams = IpcUtils::OperationParams;
+    static bool HideProcessWindows(
+        DWORD processId,
+        Options options,
+        QString* errorMessage = nullptr,
+        HANDLE expectedProcess = nullptr
+    );
+    static bool
+    HideWindow(HWND windowHandle, Options options, QString* errorMessage = nullptr, DWORD expectedProcessId = 0);
+    static bool UnhideProcessWindows(DWORD processId, Options options, QString* errorMessage = nullptr);
+    static bool
+    UnhideWindow(HWND windowHandle, Options options, QString* errorMessage = nullptr, DWORD expectedProcessId = 0);
 
-    // Core implementation methods
+   private:
     static bool performWindowOperation(
         DWORD processId,
         HWND windowHandle,
-        bool hideOperation,
-        bool hideTaskbarIcon,
-        QString* errorMessage
+        IpcUtils::Target target,
+        IpcUtils::Operation operation,
+        Options options,
+        QString* errorMessage,
+        HANDLE expectedProcess
     );
-    static HWND findMainWindowForProcess(DWORD processId);
-    static bool validateProcess(DWORD processId, QString* errorMessage);
-    static std::string getInvisibilisDllPath(bool is64Bit, QString* errorMessage);
-    static bool performInvisibilisDllInjection(
-        DWORD processId,
-        bool is64Bit,
-        bool hideOperation,
-        bool hideTaskbarIcon,
-        QString* errorMessage
-    );
-    static bool injectInvisibilisDll(
-        DWORD processId,
-        bool hideOperation,
-        bool hideTaskbarIcon,
-        bool is64BitTarget,
-        QString* errorMessage
-    );
-    static bool waitForInjectionCompletion(HANDLE hThread, DWORD& exitCode, QString* errorMessage);
-
-    // Utility methods
-    static bool
-    getRemoteLoadLibraryAddress(DWORD processId, bool is64BitTarget, FARPROC& address, QString* errorMessage);
-    static QString formatErrorMessage(DWORD errorCode);
-    static QString getWindowsErrorString(DWORD errorCode);
-    static void setErrorMessage(QString* errorMessage, const QString& message);
-
-    // Window enumeration callback
-    static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam);
 };

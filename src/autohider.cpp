@@ -5,47 +5,70 @@
 
 #include <QDebug>
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QMetaObject>
-#include <QThread>
+#include <QtConcurrentRun>
 
 #include "procutils.h"
 #include "settings.h"
 #include "windowhider.h"
 
-Autohider::Autohider(QObject* parent) : QObject(parent), m_workerThread(nullptr), m_isRunning(false) {
-    // Create worker thread
-    m_workerThread = new WmiWorkerThread(this);
+namespace {
+struct HideResult {
+    bool attempted = false;
+    bool succeeded = false;
+    QString error;
+};
+}  // namespace
 
-    // Connect worker thread signals
+Autohider::Autohider(QObject* parent) : QObject(parent), m_workerThread(new WmiWorkerThread(this)), m_isRunning(false) {
+    m_windowTimer.setSingleShot(true);
+    m_existingTimer.setSingleShot(true);
+    connect(&m_windowTimer, &QTimer::timeout, this, &Autohider::checkPendingWindows);
+    connect(&m_existingTimer, &QTimer::timeout, this, &Autohider::scanExistingProcesses);
     connect(m_workerThread, &WmiWorkerThread::processCreated, this, &Autohider::onProcessCreated);
     connect(m_workerThread, &WmiWorkerThread::wmiError, this, &Autohider::onWmiError);
+    connect(m_workerThread, &WmiWorkerThread::watcherFinished, this, &Autohider::onWorkerFinished);
 }
 
 Autohider::~Autohider() {
     stop();
+    // COM teardown may block: the worker outlives this receiver until its thread actually exits.
+    if (m_workerThread->runGeneration() && !m_workerThread->wait(0)) {
+        m_workerThread->setParent(nullptr);
+        m_workerThread->deleteWhenFinished();
+    }
 }
 
 void Autohider::start() {
-    QMutexLocker locker(&m_mutex);
-
-    if (m_isRunning) {
+    if (m_isRunning || m_restartRequested) {
+        return;
+    }
+    if (m_workerThread->runGeneration() && !m_workerThread->wait(0)) {
+        m_restartRequested = true;
+        m_workerThread->stopWatching();
         return;
     }
 
-    m_isRunning = true;
-    m_workerThread->startWatching();
+    QString error;
+    setRunning(true);
+    if (!m_workerThread->startWatching(&error)) {
+        setRunning(false);
+        emit errorOccurred(QString("WMI Error: %1").arg(error));
+    }
 }
 
 void Autohider::stop() {
-    QMutexLocker locker(&m_mutex);
-
-    if (!m_isRunning) {
-        return;
+    m_restartRequested = false;
+    setRunning(false);
+    m_pendingProcesses.clear();
+    for (const auto& canceled : m_queuedHides) {
+        canceled->canceled = true;
     }
-
-    m_isRunning = false;
+    m_queuedHides.clear();
+    m_windowTimer.stop();
+    closeExistingSnapshot();
     m_workerThread->stopWatching();
 }
 
@@ -54,9 +77,31 @@ bool Autohider::isRunning() const {
     return m_isRunning;
 }
 
-void Autohider::setList(const QStringList& list) {
+void Autohider::setRunning(bool running) {
     QMutexLocker locker(&m_mutex);
-    m_list = list;
+    m_isRunning = running;
+}
+
+void Autohider::setList(const QStringList& list) {
+    {
+        QMutexLocker locker(&m_mutex);
+        m_list = list;
+    }
+    for (auto it = m_pendingProcesses.begin(); it != m_pendingProcesses.end();) {
+        if (!shouldProcessBeHiddenFromList(it->path, list)) {
+            it = m_pendingProcesses.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_queuedHides.begin(); it != m_queuedHides.end();) {
+        if (!shouldProcessBeHiddenFromList(it.value()->path, list)) {
+            it.value()->canceled = true;
+            it = m_queuedHides.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 QStringList Autohider::getList() const {
@@ -64,76 +109,66 @@ QStringList Autohider::getList() const {
     return m_list;
 }
 
-void Autohider::onProcessCreated(DWORD processId, const QString& processName, const QString& executablePath) {
+void Autohider::onProcessCreated(
+    quint64 generation,
+    DWORD processId,
+    const QString& processName,
+    const QString& executablePath
+) {
+    if (!m_isRunning || generation != m_workerThread->generation()) {
+        return;
+    }
+
     qDebug() << "Process created:" << processName;
-
     emit processDetected(processId, processName, executablePath);
-
-    if (!shouldProcessBeHidden(executablePath)) {
-        qDebug() << "Process not in autohide list, skipping hiding:" << processName;
+    if (!m_isRunning || generation != m_workerThread->generation() || !shouldProcessBeHidden(executablePath)) {
         return;
     }
-
-    // Wait for process to create windows with configurable timeout
-    bool hasWindows = processHasWindows(processId);
-    if (!hasWindows) {
-        int maxWaitMs = Settings::instance()->maxWindowCreationWaitMs();
-        if (maxWaitMs > 0) {
-            QElapsedTimer timer;
-            timer.start();
-
-            while (!hasWindows && timer.elapsed() < maxWaitMs) {
-                qDebug() << "Waiting for process windows to appear for PID:" << processId;
-                QThread::msleep(kWindowCheckIntervalMs);
-                hasWindows = processHasWindows(processId);
-            }
-        }
-    }
-
-    if (!hasWindows) {
-        qDebug() << "Process has no windows, skipping hiding:" << processName;
-        return;
-    }
-
-    QString errorMessage;
-    if (!hideProcessWindows(processId, &errorMessage)) {
-        emit errorOccurred(
-            QString("Failed to hide process %1 (PID: %2): %3").arg(processName).arg(processId).arg(errorMessage)
-        );
-        return;
-    }
-
-    emit processHidden(processId, processName, executablePath);
-
-    // Show notification if enabled
-    if (Settings::instance()->autohideNotify()) {
-        emit notificationRequested(
-            "Process Hidden", QString("Process '%1' has been automatically hidden").arg(processName)
-        );
-    }
+    queueWindowCheck(processId, processName, executablePath, false);
 }
 
-void Autohider::onWmiError(const QString& errorMessage) {
+void Autohider::onWmiError(quint64 generation, const QString& errorMessage) {
+    if (!m_isRunning || generation != m_workerThread->generation()) {
+        return;
+    }
+    stop();
     emit errorOccurred(QString("WMI Error: %1").arg(errorMessage));
 }
 
+void Autohider::onWorkerFinished(quint64 generation) {
+    if (generation != m_workerThread->runGeneration() || (!m_restartRequested && !m_isRunning)) {
+        return;
+    }
+    if (!m_workerThread->wait(0)) {
+        // finished can precede native TLS cleanup; zero-time polling never blocks the GUI thread.
+        QTimer::singleShot(25, this, [this, generation]() { onWorkerFinished(generation); });
+        return;
+    }
+    if (m_restartRequested) {
+        m_restartRequested = false;
+        start();
+    } else if (generation == m_workerThread->generation()) {
+        setRunning(false);
+        m_pendingProcesses.clear();
+        m_windowTimer.stop();
+        closeExistingSnapshot();
+        emit errorOccurred("WMI watcher stopped unexpectedly. Re-enable autohide to retry.");
+    }
+}
+
 bool Autohider::shouldProcessBeHidden(const QString& executablePath) const {
-    QString processName = getProcessName(executablePath);
-    return isProcessNameInList(processName) || isFullPathInList(executablePath);
+    return shouldProcessBeHiddenFromList(executablePath, getList());
 }
 
 bool Autohider::shouldProcessBeHiddenFromList(const QString& executablePath, const QStringList& list) const {
-    QString processName = getProcessName(executablePath);
-    return isProcessNameInListFromList(processName, list) || isFullPathInListFromList(executablePath, list);
+    return isProcessNameInListFromList(getProcessName(executablePath), list) ||
+           isFullPathInListFromList(executablePath, list);
 }
 
 bool Autohider::isProcessNameInListFromList(const QString& processName, const QStringList& list) const {
     for (const QString& listEntry : list) {
-        // Skip entries that look like full paths
-        if (listEntry.contains('\\') || listEntry.contains('/')) {
-            continue;
-        }
-        if (processName.compare(listEntry, Qt::CaseInsensitive) == 0) {
+        if (!listEntry.contains('\\') && !listEntry.contains('/') &&
+            processName.compare(listEntry, Qt::CaseInsensitive) == 0) {
             return true;
         }
     }
@@ -141,189 +176,247 @@ bool Autohider::isProcessNameInListFromList(const QString& processName, const QS
 }
 
 bool Autohider::isFullPathInListFromList(const QString& fullPath, const QStringList& list) const {
-    QString normalizedFullPath = normalizePath(fullPath);
-
+    const QString normalizedFullPath = normalizePath(fullPath);
     for (const QString& listEntry : list) {
-        // Check if list entry is a full path
-        if (listEntry.contains('\\') || listEntry.contains('/')) {
-            QString normalizedListEntry = normalizePath(listEntry);
-
-            if (normalizedFullPath == normalizedListEntry) {
-                return true;
-            }
-
-            // Also check if the list entry is contained in the full path (for relative paths)
-            if (normalizedFullPath.endsWith(normalizedListEntry)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-bool Autohider::processHasWindows(DWORD processId) const {
-    HWND mainWindow = ProcUtils::getProcessMainWindowHandle(processId);
-    return mainWindow != nullptr;
-}
-
-bool Autohider::hideProcessWindows(DWORD processId, QString* errorMessage) {
-    return WindowHider::HideProcessWindows(processId, false, errorMessage);
-}
-
-QString Autohider::getProcessName(const QString& executablePath) const {
-    QFileInfo fileInfo(executablePath);
-    return fileInfo.fileName();
-}
-
-bool Autohider::isProcessNameInList(const QString& processName) const {
-    QMutexLocker locker(&m_mutex);
-    for (const QString& listEntry : m_list) {
-        // Skip entries that look like full paths
-        if (listEntry.contains('\\') || listEntry.contains('/')) {
+        if (!listEntry.contains('\\') && !listEntry.contains('/')) {
             continue;
         }
-        if (processName.compare(listEntry, Qt::CaseInsensitive) == 0) {
+        const QString normalizedListEntry = normalizePath(listEntry);
+        if (normalizedFullPath == normalizedListEntry) {
+            return true;
+        }
+        // Only a relative entry may match a suffix, and it must begin at a path-component boundary.
+        if (QDir::isRelativePath(listEntry) && normalizedFullPath.endsWith('/' + normalizedListEntry)) {
             return true;
         }
     }
     return false;
 }
 
-bool Autohider::isFullPathInList(const QString& fullPath) const {
-    QMutexLocker locker(&m_mutex);
+bool Autohider::processHasWindows(DWORD processId) const {
+    return ProcUtils::processHasVisibleTopLevelWindow(processId);
+}
 
-    QString normalizedFullPath = normalizePath(fullPath);
-
-    for (const QString& listEntry : m_list) {
-        // Check if list entry is a full path
-        if (listEntry.contains('\\') || listEntry.contains('/')) {
-            QString normalizedListEntry = normalizePath(listEntry);
-            qDebug() << "Normalized full path:" << normalizedFullPath;
-            qDebug() << "Normalized list entry:" << normalizedListEntry;
-
-            if (normalizedFullPath == normalizedListEntry) {
-                return true;
-            }
-
-            // Also check if the list entry is contained in the full path (for relative paths)
-            if (normalizedFullPath.endsWith(normalizedListEntry)) {
-                return true;
-            }
-        }
-    }
-    return false;
+QString Autohider::getProcessName(const QString& executablePath) const {
+    return QFileInfo(executablePath).fileName();
 }
 
 QString Autohider::normalizePath(const QString& path) const {
     if (path.isEmpty()) {
         return path;
     }
-
-    // Clean the path, convert backslashes to forward slashes, and make lowercase
-    QString normalized = QDir::cleanPath(path).replace('\\', '/').toLower();
-
-    // Remove trailing slash if present (except for root paths)
+    QString normalized = QDir::cleanPath(QString(path).replace('\\', '/')).toLower();
     if (normalized.length() > 1 && normalized.endsWith('/')) {
         normalized.chop(1);
     }
-
     return normalized;
 }
 
-void Autohider::hideExistingProcesses() {
-    // Get a copy of the list to avoid holding the mutex during the entire operation
-    QStringList listCopy;
-    {
-        QMutexLocker locker(&m_mutex);
-        listCopy = m_list;
+void Autohider::queueWindowCheck(DWORD processId, const QString& processName, const QString& path, bool existing) {
+    if (!m_isRunning || !shouldProcessBeHidden(path) || m_pendingProcesses.contains(processId) ||
+        m_queuedHides.contains(processId)) {
+        return;
     }
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, processId);
+    if (!handle) {
+        DWORD error = GetLastError();
+        if (error == ERROR_ACCESS_DENIED) {
+            emit errorOccurred(QString("Cannot watch %1 (PID %2): run Evanesco with the target's privileges")
+                                   .arg(processName)
+                                   .arg(processId));
+        } else if (error != ERROR_INVALID_PARAMETER) {
+            emit errorOccurred(
+                QString("Cannot watch %1 (PID %2): Windows error %3").arg(processName).arg(processId).arg(error)
+            );
+        }
+        return;
+    }
+    auto identity = std::make_shared<ProcessIdentity>(handle);
+    if (WaitForSingleObject(handle, 0) != WAIT_TIMEOUT) {
+        return;
+    }
+    wchar_t imagePath[32768];
+    DWORD length = 32768;
+    if (!QueryFullProcessImageNameW(handle, 0, imagePath, &length)) {
+        DWORD error = GetLastError();
+        if (WaitForSingleObject(handle, 0) == WAIT_TIMEOUT) {
+            emit errorOccurred(QString("Cannot read the executable path for %1 (PID %2): Windows error %3")
+                                   .arg(processName)
+                                   .arg(processId)
+                                   .arg(error));
+        }
+        return;
+    }
+    const QString actualPath = QString::fromWCharArray(imagePath, length);
+    const bool cachedPathIsName = !path.contains('\\') && !path.contains('/');
+    const bool sameImage = cachedPathIsName ? getProcessName(actualPath).compare(path, Qt::CaseInsensitive) == 0
+                                            : normalizePath(actualPath) == normalizePath(path);
+    if (!sameImage || !shouldProcessBeHidden(actualPath)) {
+        return;
+    }
+    PendingProcess process{
+        getProcessName(actualPath),
+        actualPath,
+        QDeadlineTimer(qMax(0, Settings::instance()->maxWindowCreationWaitMs())),
+        existing,
+        identity
+    };
+    if (processHasWindows(processId)) {
+        hideMatchingProcess(processId, process);
+    } else if (!process.deadline.hasExpired()) {
+        m_pendingProcesses.insert(processId, process);
+        if (!m_windowTimer.isActive()) {
+            m_windowTimer.start(kWindowCheckIntervalMs);
+        }
+    } else {
+        qDebug() << "Process has no windows, skipping hiding:" << processName;
+    }
+}
 
-    if (listCopy.isEmpty()) {
+void Autohider::checkPendingWindows() {
+    if (!m_isRunning) {
+        return;
+    }
+    const auto ids = m_pendingProcesses.keys();
+    for (DWORD processId : ids) {
+        if (!m_isRunning) {
+            return;
+        }
+        auto it = m_pendingProcesses.find(processId);
+        if (it == m_pendingProcesses.end()) {
+            continue;
+        }
+        if (WaitForSingleObject(it->identity->handle, 0) != WAIT_TIMEOUT || !shouldProcessBeHidden(it->path)) {
+            m_pendingProcesses.erase(it);
+        } else if (processHasWindows(processId)) {
+            PendingProcess process = it.value();
+            m_pendingProcesses.erase(it);
+            hideMatchingProcess(processId, process);
+        } else if (it->deadline.hasExpired()) {
+            m_pendingProcesses.erase(it);
+        }
+    }
+    if (m_isRunning && !m_pendingProcesses.isEmpty()) {
+        m_windowTimer.start(kWindowCheckIntervalMs);
+    }
+}
+
+void Autohider::hideMatchingProcess(DWORD processId, const PendingProcess& process) {
+    if (!m_isRunning || !shouldProcessBeHidden(process.path) || m_queuedHides.contains(processId) ||
+        WaitForSingleObject(process.identity->handle, 0) != WAIT_TIMEOUT) {
+        return;
+    }
+    WindowHider::Options options;
+    options.hideTaskbarIcon = false;
+    options.randomizeDllFileName = Settings::instance()->randomizeDllFileName();
+    const auto job = std::make_shared<HideJob>();
+    job->path = process.path;
+    m_queuedHides.insert(processId, job);
+    auto* watcher = new QFutureWatcher<HideResult>(this);
+    connect(watcher, &QFutureWatcher<HideResult>::finished, this, [this, watcher, job, processId, process]() {
+        const HideResult result = watcher->result();
+        watcher->deleteLater();
+        if (m_queuedHides.value(processId) == job) {
+            m_queuedHides.remove(processId);
+        }
+        if (!result.attempted) {
+            return;
+        }
+        if (!result.succeeded) {
+            emit errorOccurred(
+                QString("Failed to hide process %1 (PID: %2): %3").arg(process.name).arg(processId).arg(result.error)
+            );
+            return;
+        }
+        // An injection already in progress cannot be canceled; report what actually happened even after stop().
+        if (process.existing) {
+            ++m_existingHidden;
+            qDebug() << "Hidden existing process:" << process.name << "(PID:" << processId << ")";
+        }
+        emit processHidden(processId, process.name, process.path);
+        if (m_isRunning && shouldProcessBeHidden(process.path) && Settings::instance()->autohideNotify()) {
+            emit notificationRequested(
+                "Process Hidden",
+                process.existing ? QString("Existing process '%1' has been hidden").arg(process.name)
+                                 : QString("Process '%1' has been automatically hidden").arg(process.name)
+            );
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([job, options, processId, identity = process.identity]() {
+        HideResult result;
+        if (!job->canceled.load() && WaitForSingleObject(identity->handle, 0) == WAIT_TIMEOUT) {
+            result.attempted = true;
+            result.succeeded = WindowHider::HideProcessWindows(processId, options, &result.error, identity->handle);
+        }
+        return result;
+    }));
+}
+
+void Autohider::hideExistingProcesses() {
+    if (!m_isRunning) {
+        return;
+    }
+    closeExistingSnapshot();
+    if (getList().isEmpty()) {
         qDebug() << "No processes in autohide list, skipping existing process hiding";
         return;
     }
-
-    qDebug() << "Searching for existing processes to hide...";
-
-    // Get all running processes using ProcUtils
-    HANDLE hProcessSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hProcessSnap == INVALID_HANDLE_VALUE) {
-        qDebug() << "Failed to create process snapshot";
+    m_existingChecked = 0;
+    m_existingHidden = 0;
+    m_existingSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (m_existingSnapshot == INVALID_HANDLE_VALUE) {
+        emit errorOccurred(QString("Failed to create process snapshot (error %1)").arg(GetLastError()));
         return;
     }
-
-    PROCESSENTRY32 pe32;
-    pe32.dwSize = sizeof(PROCESSENTRY32);
-
-    if (!Process32First(hProcessSnap, &pe32)) {
-        CloseHandle(hProcessSnap);
-        qDebug() << "Failed to get first process";
+    m_existingEntry.dwSize = sizeof(m_existingEntry);
+    if (!Process32First(m_existingSnapshot, &m_existingEntry)) {
+        DWORD error = GetLastError();
+        closeExistingSnapshot();
+        if (error != ERROR_NO_MORE_FILES) {
+            emit errorOccurred(QString("Failed to read process snapshot (error %1)").arg(error));
+        }
         return;
     }
+    m_existingTimer.start(0);
+}
 
-    int hiddenCount = 0;
-    int checkedCount = 0;
-
-    do {
-        DWORD processId = pe32.th32ProcessID;
-
-        // Skip system processes
-        if (processId <= 4) {
-            continue;
-        }
-
-        checkedCount++;
-
-        // Get executable path
-        QString executablePath = ProcUtils::getProcessExecutablePath(processId);
-        if (executablePath.isEmpty()) {
-            continue;
-        }
-
-        // Check if this process should be hidden (use copy to avoid mutex issues)
-        if (shouldProcessBeHiddenFromList(executablePath, listCopy)) {
-            QString processName = getProcessName(executablePath);
-
-            // Check if process has windows (wait with timeout like in onProcessCreated)
-            bool hasWindows = processHasWindows(processId);
-            if (!hasWindows) {
-                int maxWaitMs = Settings::instance()->maxWindowCreationWaitMs();
-                if (maxWaitMs > 0) {
-                    QElapsedTimer timer;
-                    timer.start();
-
-                    while (!hasWindows && timer.elapsed() < maxWaitMs) {
-                        QThread::msleep(kWindowCheckIntervalMs);
-                        hasWindows = processHasWindows(processId);
-                    }
-                }
-            }
-
-            if (hasWindows) {
-                QString errorMessage;
-                if (hideProcessWindows(processId, &errorMessage)) {
-                    hiddenCount++;
-                    qDebug() << "Hidden existing process:" << processName << "(PID:" << processId << ")";
-
-                    // Emit signals for consistency
-                    emit processHidden(processId, processName, executablePath);
-
-                    // Show notification if enabled
-                    if (Settings::instance()->autohideNotify()) {
-                        emit notificationRequested(
-                            "Process Hidden", QString("Existing process '%1' has been hidden").arg(processName)
-                        );
-                    }
-                } else {
-                    qDebug() << "Failed to hide existing process:" << processName << "Error:" << errorMessage;
-                }
+void Autohider::scanExistingProcesses() {
+    for (int n = 0; m_isRunning && m_existingSnapshot != INVALID_HANDLE_VALUE && n < kExistingScanBatchSize; ++n) {
+        const DWORD processId = m_existingEntry.th32ProcessID;
+        if (processId > 4) {
+            ++m_existingChecked;
+            QString path = ProcUtils::getProcessExecutablePath(processId);
+            if (m_isRunning && !path.isEmpty() && shouldProcessBeHidden(path)) {
+                queueWindowCheck(processId, getProcessName(path), path, true);
             }
         }
-    } while (Process32Next(hProcessSnap, &pe32));
+        if (!m_isRunning || m_existingSnapshot == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        if (!Process32Next(m_existingSnapshot, &m_existingEntry)) {
+            DWORD error = GetLastError();
+            closeExistingSnapshot();
+            if (error != ERROR_NO_MORE_FILES) {
+                emit errorOccurred(QString("Failed to read process snapshot (error %1)").arg(error));
+            }
+            qDebug() << "Finished checking existing processes. Checked:" << m_existingChecked
+                     << "Hidden so far:" << m_existingHidden;
+            return;
+        }
+    }
+    if (m_isRunning && m_existingSnapshot != INVALID_HANDLE_VALUE) {
+        m_existingTimer.start(0);
+    }
+}
 
-    CloseHandle(hProcessSnap);
-
-    qDebug() << "Finished checking existing processes. Checked:" << checkedCount << "Hidden:" << hiddenCount;
+void Autohider::closeExistingSnapshot() {
+    m_existingTimer.stop();
+    if (m_existingSnapshot != INVALID_HANDLE_VALUE) {
+        if (!CloseHandle(m_existingSnapshot)) {
+            qWarning() << "Failed to close process snapshot:" << GetLastError();
+        }
+        m_existingSnapshot = INVALID_HANDLE_VALUE;
+    }
 }
 
 // WmiWorkerThread Implementation
@@ -333,265 +426,253 @@ WmiWorkerThread::WmiWorkerThread(QObject* parent)
       m_pLoc(nullptr),
       m_pUnsecApp(nullptr),
       m_pStubUnk(nullptr),
+      m_pStubSink(nullptr),
       m_pSink(nullptr),
       m_shouldStop(false),
       m_stopEvent(nullptr) {}
 
 WmiWorkerThread::~WmiWorkerThread() {
     stopWatching();
-
-    if (m_stopEvent) {
-        CloseHandle(m_stopEvent);
-        m_stopEvent = nullptr;
+    if (m_stopEvent && !CloseHandle(m_stopEvent)) {
+        qWarning() << "Failed to close WMI stop event:" << GetLastError();
     }
 }
 
-void WmiWorkerThread::startWatching() {
+bool WmiWorkerThread::startWatching(QString* errorMessage) {
     if (isRunning()) {
-        return;
+        *errorMessage = "WMI worker is still stopping";
+        return false;
     }
-
-    // Create stop event if it doesn't exist
     if (!m_stopEvent) {
         m_stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         if (!m_stopEvent) {
-            DWORD error = GetLastError();
-            emit wmiError(QString("Failed to create stop event, error: %1").arg(error));
-            return;
+            *errorMessage = QString("Failed to create stop event, error: %1").arg(GetLastError());
+            return false;
         }
     }
-
-    // Reset the event and start flag
-    ResetEvent(m_stopEvent);
+    if (!ResetEvent(m_stopEvent)) {
+        *errorMessage = QString("Failed to reset stop event, error: %1").arg(GetLastError());
+        return false;
+    }
     m_shouldStop = false;
+    m_runGeneration = ++m_generation;
     start();
+    return true;
 }
 
 void WmiWorkerThread::stopWatching() {
     m_shouldStop = true;
-
-    // Signal the stop event to wake up the event loop
-    if (m_stopEvent) {
-        SetEvent(m_stopEvent);
+    ++m_generation;
+    if (m_stopEvent && !SetEvent(m_stopEvent)) {
+        qWarning() << "Failed to signal WMI stop event:" << GetLastError();
     }
+}
 
-    if (isRunning()) {
-        qDebug() << "Waiting for WMI worker thread to finish...";
-        wait(3000);  // Wait up to 3 seconds for thread to finish
-        if (isRunning()) {
-            qDebug() << "WMI worker thread did not finish gracefully, terminating...";
-            terminate();
-            wait(1000);
-        }
+void WmiWorkerThread::deleteWhenFinished() {
+    if (!wait(0)) {
+        QTimer::singleShot(25, this, &WmiWorkerThread::deleteWhenFinished);
+    } else {
+        deleteLater();
     }
 }
 
 void WmiWorkerThread::run() {
-    // Initialize COM in STA mode for this thread
+    const quint64 generation = m_runGeneration;
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) {
-        emit wmiError(QString("Failed to initialize COM: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0')));
-        return;
-    }
-
-    // Initialize COM security
-    hr = CoInitializeSecurity(
-        nullptr,                      // Security descriptor
-        -1,                           // COM authentication
-        nullptr,                      // Authentication services
-        nullptr,                      // Reserved
-        RPC_C_AUTHN_LEVEL_NONE,       // Default authentication
-        RPC_C_IMP_LEVEL_IMPERSONATE,  // Default Impersonation
-        nullptr,                      // Authentication info
-        EOAC_NONE,                    // Additional capabilities
-        nullptr                       // Reserved
-    );
-
-    if (FAILED(hr) && hr != RPC_E_TOO_LATE) {
         emit wmiError(
-            QString("Failed to initialize COM security: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
+            generation, QString("Failed to initialize COM: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
         );
+    } else {
+        hr = CoInitializeSecurity(
+            nullptr,
+            -1,
+            nullptr,
+            nullptr,
+            RPC_C_AUTHN_LEVEL_NONE,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            nullptr,
+            EOAC_NONE,
+            nullptr
+        );
+        if (FAILED(hr) && hr != RPC_E_TOO_LATE) {
+            emit wmiError(
+                generation,
+                QString("Failed to initialize COM security: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
+            );
+        } else {
+            if (!m_shouldStop && initializeWmi(generation) && !m_shouldStop) {
+                emit watcherReady(generation);
+                processWmiEvents(generation);
+            }
+            cleanupWmi(generation);
+        }
         CoUninitialize();
-        return;
     }
-
-    if (initializeWmi()) {
-        processWmiEvents();
-    }
-
-    cleanupWmi();
-    CoUninitialize();
+    emit watcherFinished(generation);
 }
 
-bool WmiWorkerThread::initializeWmi() {
-    HRESULT hr;
-
-    // Create WMI locator
-    hr = CoCreateInstance(
+bool WmiWorkerThread::initializeWmi(quint64 generation) {
+    HRESULT hr = CoCreateInstance(
         CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_IWbemLocator, reinterpret_cast<LPVOID*>(&m_pLoc)
     );
-
     if (FAILED(hr)) {
-        emit wmiError(QString("Failed to create WbemLocator: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0')));
+        emit wmiError(
+            generation, QString("Failed to create WbemLocator: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
+        );
         return false;
     }
-
-    // Connect to WMI
-    hr = m_pLoc->ConnectServer(
-        _bstr_t(L"ROOT\\CIMV2"),
-        nullptr,  // User name
-        nullptr,  // User password
-        nullptr,  // Locale
-        0,        // Security flags
-        nullptr,  // Authority
-        nullptr,  // Context object
-        &m_pSvc
-    );
-
-    if (FAILED(hr)) {
-        emit wmiError(QString("Failed to connect to WMI: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0')));
+    if (m_shouldStop) {
         return false;
     }
-
-    // Set security levels on the proxy
+    hr = m_pLoc->ConnectServer(_bstr_t(L"ROOT\\CIMV2"), nullptr, nullptr, nullptr, 0, nullptr, nullptr, &m_pSvc);
+    if (FAILED(hr)) {
+        emit wmiError(
+            generation, QString("Failed to connect to WMI: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
+        );
+        return false;
+    }
+    if (m_shouldStop) {
+        return false;
+    }
     hr = CoSetProxyBlanket(
-        m_pSvc,                       // Indicates the proxy to set
-        RPC_C_AUTHN_WINNT,            // RPC_C_AUTHN_xxx
-        RPC_C_AUTHZ_NONE,             // RPC_C_AUTHZ_xxx
-        nullptr,                      // Server principal name
-        RPC_C_AUTHN_LEVEL_CALL,       // RPC_C_AUTHN_LEVEL_xxx
-        RPC_C_IMP_LEVEL_IMPERSONATE,  // RPC_C_IMP_LEVEL_xxx
-        nullptr,                      // client identity
-        EOAC_NONE                     // proxy capabilities
+        m_pSvc,
+        RPC_C_AUTHN_WINNT,
+        RPC_C_AUTHZ_NONE,
+        nullptr,
+        RPC_C_AUTHN_LEVEL_CALL,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
+        nullptr,
+        EOAC_NONE
     );
-
     if (FAILED(hr)) {
-        emit wmiError(QString("Failed to set proxy blanket: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0')));
+        emit wmiError(
+            generation, QString("Failed to set proxy blanket: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
+        );
         return false;
     }
-
-    return setupEventSink();
+    return !m_shouldStop && setupEventSink(generation);
 }
 
-bool WmiWorkerThread::setupEventSink() {
-    HRESULT hr;
-
-    // Create an unsecured apartment for the event sink
-    hr = CoCreateInstance(
+bool WmiWorkerThread::setupEventSink(quint64 generation) {
+    HRESULT hr = CoCreateInstance(
         CLSID_UnsecuredApartment,
         nullptr,
         CLSCTX_LOCAL_SERVER,
         IID_IUnsecuredApartment,
         reinterpret_cast<void**>(&m_pUnsecApp)
     );
-
     if (FAILED(hr)) {
         emit wmiError(
+            generation,
             QString("Failed to create unsecured apartment: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
         );
         return false;
     }
-
-    // Create event sink
-    m_pSink = new WmiEventSink(this);
-    m_pSink->AddRef();
-
-    // Create a stub for the event sink
-    hr = m_pUnsecApp->CreateObjectStub(m_pSink, &m_pStubUnk);
-    if (FAILED(hr)) {
-        emit wmiError(QString("Failed to create object stub: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0')));
+    if (m_shouldStop) {
         return false;
     }
-
-    // Register for process creation events
+    m_pSink = new WmiEventSink(this, generation);
+    hr = m_pUnsecApp->CreateObjectStub(m_pSink, &m_pStubUnk);
+    if (FAILED(hr)) {
+        emit wmiError(
+            generation, QString("Failed to create object stub: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
+        );
+        return false;
+    }
+    if (m_shouldStop) {
+        return false;
+    }
+    hr = m_pStubUnk->QueryInterface(IID_IWbemObjectSink, reinterpret_cast<void**>(&m_pStubSink));
+    if (FAILED(hr)) {
+        emit wmiError(
+            generation, QString("Failed to query WMI sink stub: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
+        );
+        return false;
+    }
+    if (m_shouldStop) {
+        return false;
+    }
     hr = m_pSvc->ExecNotificationQueryAsync(
         _bstr_t(L"WQL"),
         _bstr_t(L"SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'"),
         WBEM_FLAG_SEND_STATUS,
         nullptr,
-        m_pSink
+        m_pStubSink
     );
-
     if (FAILED(hr)) {
         emit wmiError(
+            generation,
             QString("Failed to register for process events: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'))
         );
         return false;
     }
-
+    m_subscriptionActive = true;
     return true;
 }
 
-void WmiWorkerThread::processWmiEvents() {
-    if (!m_stopEvent) {
-        emit wmiError("Stop event not initialized");
-        return;
-    }
-
+void WmiWorkerThread::processWmiEvents(quint64 generation) {
     qDebug() << "WMI event loop started";
-
     while (!m_shouldStop) {
-        // Wait for either COM messages or stop event
-        // This is much more efficient than polling with timeouts
-        DWORD waitResult = MsgWaitForMultipleObjects(
-            1,             // Number of handles to wait for
-            &m_stopEvent,  // Array of handles (just stop event)
-            FALSE,         // Wait for any object (not all)
-            INFINITE,      // Wait indefinitely
-            QS_ALLINPUT    // Wake up for any message
-        );
-
+        DWORD waitResult = MsgWaitForMultipleObjects(1, &m_stopEvent, FALSE, INFINITE, QS_ALLINPUT);
         if (waitResult == WAIT_OBJECT_0) {
-            // Stop event was signaled
-            qDebug() << "WMI event loop stop signal received";
             break;
-        } else if (waitResult == WAIT_OBJECT_0 + 1) {
-            // Messages are available - process them
+        }
+        if (waitResult == WAIT_OBJECT_0 + 1) {
             MSG msg;
-            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            while (!m_shouldStop && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
             }
-        } else if (waitResult == WAIT_FAILED) {
-            // Error occurred
-            DWORD error = GetLastError();
-            emit wmiError(QString("MsgWaitForMultipleObjects failed with error: %1").arg(error));
-            qDebug() << "WMI event loop failed with error:" << error;
-            break;
         } else {
-            // This should not happen with INFINITE timeout, but handle it gracefully
-            qDebug() << "WMI event loop unexpected wait result:" << waitResult;
+            emit wmiError(
+                generation,
+                QString("WMI event loop wait failed (result %1, error %2)")
+                    .arg(waitResult)
+                    .arg(waitResult == WAIT_FAILED ? GetLastError() : 0)
+            );
+            break;
         }
     }
-
     qDebug() << "WMI event loop stopped";
 }
 
-void WmiWorkerThread::cleanupWmi() {
-    if (m_pSvc) {
-        m_pSvc->CancelAsyncCall(m_pSink);
+void WmiWorkerThread::cleanupWmi(quint64 generation) {
+    if (m_subscriptionActive) {
+        HRESULT hr = m_pSvc->CancelAsyncCall(m_pStubSink);
+        if (FAILED(hr)) {
+            const QString error =
+                QString("Failed to cancel WMI subscription: 0x%1").arg(static_cast<uint32_t>(hr), 8, 16, QChar('0'));
+            qWarning() << error;
+            if (!m_shouldStop) {
+                emit wmiError(generation, error);
+            }
+        }
+        m_subscriptionActive = false;
     }
-
     if (m_pSink) {
-        m_pSink->Release();
-        m_pSink = nullptr;
+        m_pSink->detachParent();
     }
-
+    if (m_pStubSink) {
+        m_pStubSink->Release();
+        m_pStubSink = nullptr;
+    }
     if (m_pStubUnk) {
         m_pStubUnk->Release();
         m_pStubUnk = nullptr;
     }
-
     if (m_pUnsecApp) {
         m_pUnsecApp->Release();
         m_pUnsecApp = nullptr;
     }
-
     if (m_pSvc) {
         m_pSvc->Release();
         m_pSvc = nullptr;
     }
-
+    if (m_pSink) {
+        m_pSink->Release();
+        m_pSink = nullptr;
+    }
     if (m_pLoc) {
         m_pLoc->Release();
         m_pLoc = nullptr;
@@ -599,9 +680,15 @@ void WmiWorkerThread::cleanupWmi() {
 }
 
 // WmiEventSink Implementation
-WmiEventSink::WmiEventSink(WmiWorkerThread* parent) : m_refCount(1), m_parent(parent) {}
+WmiEventSink::WmiEventSink(WmiWorkerThread* parent, quint64 generation)
+    : m_refCount(1), m_parent(parent), m_generation(generation) {}
 
 WmiEventSink::~WmiEventSink() {}
+
+void WmiEventSink::detachParent() {
+    QMutexLocker locker(&m_parentMutex);
+    m_parent = nullptr;
+}
 
 HRESULT WmiEventSink::QueryInterface(REFIID riid, void** ppv) {
     if (riid == IID_IUnknown || riid == IID_IWbemObjectSink) {
@@ -632,15 +719,16 @@ HRESULT WmiEventSink::Indicate(LONG lObjectCount, IWbemClassObject** apObjArray)
         QString executablePath;
 
         if (extractProcessInfo(apObjArray[i], &processId, &processName, &executablePath)) {
-            // Use QMetaObject::invokeMethod to safely emit signal from worker thread
-            QMetaObject::invokeMethod(
-                m_parent,
-                "processCreated",
-                Qt::QueuedConnection,
-                Q_ARG(DWORD, processId),
-                Q_ARG(QString, processName),
-                Q_ARG(QString, executablePath)
-            );
+            QMutexLocker locker(&m_parentMutex);
+            if (m_parent) {
+                QMetaObject::invokeMethod(
+                    m_parent,
+                    [parent = m_parent, generation = m_generation, processId, processName, executablePath]() {
+                        parent->processCreated(generation, processId, processName, executablePath);
+                    },
+                    Qt::QueuedConnection
+                );
+            }
         }
     }
 
@@ -648,9 +736,19 @@ HRESULT WmiEventSink::Indicate(LONG lObjectCount, IWbemClassObject** apObjArray)
 }
 
 HRESULT WmiEventSink::SetStatus(LONG lFlags, HRESULT hResult, BSTR strParam, IWbemClassObject* pObjParam) {
-    if (FAILED(hResult) && hResult != WBEM_E_CALL_CANCELLED) {
-        QString errorMsg = QString("WMI SetStatus error: 0x%1").arg(static_cast<uint32_t>(hResult), 8, 16, QChar('0'));
-        QMetaObject::invokeMethod(m_parent, "wmiError", Qt::QueuedConnection, Q_ARG(QString, errorMsg));
+    if ((FAILED(hResult) || lFlags == WBEM_STATUS_COMPLETE) && hResult != WBEM_E_CALL_CANCELLED) {
+        QString errorMsg =
+            FAILED(hResult)
+                ? QString("WMI SetStatus error: 0x%1").arg(static_cast<uint32_t>(hResult), 8, 16, QChar('0'))
+                : QString("WMI process event subscription ended unexpectedly");
+        QMutexLocker locker(&m_parentMutex);
+        if (m_parent) {
+            QMetaObject::invokeMethod(
+                m_parent,
+                [parent = m_parent, generation = m_generation, errorMsg]() { parent->wmiError(generation, errorMsg); },
+                Qt::QueuedConnection
+            );
+        }
     }
 
     return WBEM_S_NO_ERROR;
@@ -667,39 +765,38 @@ bool WmiEventSink::extractProcessInfo(
     }
 
     VARIANT vtInstance;
+    VariantInit(&vtInstance);
     HRESULT hr = pObj->Get(L"TargetInstance", 0, &vtInstance, nullptr, nullptr);
-    if (FAILED(hr) || vtInstance.vt != VT_UNKNOWN) {
+    if (FAILED(hr) || vtInstance.vt != VT_UNKNOWN || !vtInstance.punkVal) {
+        VariantClear(&vtInstance);
         return false;
     }
 
     IWbemClassObject* pTargetInstance = nullptr;
     hr = vtInstance.punkVal->QueryInterface(IID_IWbemClassObject, reinterpret_cast<void**>(&pTargetInstance));
     VariantClear(&vtInstance);
-
     if (FAILED(hr)) {
         return false;
     }
 
-    VARIANT vtProp;
-
-    // Get process ID from the target instance
-    hr = pTargetInstance->Get(L"ProcessId", 0, &vtProp, nullptr, nullptr);
-    if (FAILED(hr) || (vtProp.vt != VT_I4 && vtProp.vt != VT_UI4)) {
+    VARIANT vtProcessId;
+    VariantInit(&vtProcessId);
+    hr = pTargetInstance->Get(L"ProcessId", 0, &vtProcessId, nullptr, nullptr);
+    bool validProcessId = SUCCEEDED(hr) && (vtProcessId.vt == VT_I4 || vtProcessId.vt == VT_UI4);
+    if (validProcessId) {
+        *processId = vtProcessId.ulVal;
+    }
+    VariantClear(&vtProcessId);
+    if (!validProcessId) {
         pTargetInstance->Release();
         return false;
     }
-    *processId = vtProp.ulVal;
-    VariantClear(&vtProp);
 
-    // Get process name from the target instance
-    hr = pTargetInstance->Get(L"Name", 0, &vtProp, nullptr, nullptr);
-    if (SUCCEEDED(hr) && vtProp.vt == VT_BSTR) {
-        *processName = bstrToQString(vtProp.bstrVal);
-        VariantClear(&vtProp);
-    } else {
-        *processName = QString("Unknown");
-    }
-
+    VARIANT vtName;
+    VariantInit(&vtName);
+    hr = pTargetInstance->Get(L"Name", 0, &vtName, nullptr, nullptr);
+    *processName = SUCCEEDED(hr) && vtName.vt == VT_BSTR ? bstrToQString(vtName.bstrVal) : QString("Unknown");
+    VariantClear(&vtName);
     pTargetInstance->Release();
 
     // Get executable path using ProcUtils (more reliable than WMI for path)

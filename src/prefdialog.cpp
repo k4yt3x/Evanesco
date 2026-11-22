@@ -6,6 +6,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSignalBlocker>
 
 #include "randutils.h"
 #include "settings.h"
@@ -36,14 +37,20 @@ PrefDialog::PrefDialog(QWidget* parent) : QDialog(parent), ui(new Ui::PrefDialog
         ui->autohideAddPushButton->setEnabled(!text.trimmed().isEmpty());
     });
 
-    // Load current settings into UI
-    loadSettings();
+    connect(settings, &Settings::hideFromScreenCaptureChanged, this, [this](bool enabled) {
+        SetWindowDisplayAffinity(reinterpret_cast<HWND>(winId()), enabled ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    });
 
-    // Apply screen capture hiding to this dialog
-    if (settings->hideFromScreenCapture()) {
-        HWND hwnd = reinterpret_cast<HWND>(this->winId());
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    }
+    connect(
+        ui->autoRefreshCheckBox, &QCheckBox::toggled, ui->autoRefreshIntervalDoubleSpinBox, &QDoubleSpinBox::setEnabled
+    );
+    connect(ui->enableTrayIconCheckBox, &QCheckBox::toggled, ui->closeToTrayCheckBox, &QCheckBox::setEnabled);
+
+    ui->autoRefreshIntervalDoubleSpinBox->setRange(
+        Settings::kMinRefreshIntervalSeconds, Settings::kMaxRefreshIntervalSeconds
+    );
+    ui->maxWindowCreationWaitMsSpinBox->setRange(0, Settings::kMaxWindowCreationWaitMs);
+    loadSettings();
 }
 
 PrefDialog::~PrefDialog() {
@@ -70,13 +77,6 @@ void PrefDialog::loadSettings() {
     ui->autohideAddPushButton->setEnabled(!ui->autohideFileNameLineEdit->text().trimmed().isEmpty());
     updateAutohideList();
 
-    // Connect the auto refresh checkbox to enable/disable interval spinbox
-    connect(
-        ui->autoRefreshCheckBox, &QCheckBox::toggled, ui->autoRefreshIntervalDoubleSpinBox, &QDoubleSpinBox::setEnabled
-    );
-
-    // Connect enable tray icon checkbox to enable/disable close to tray checkbox
-    connect(ui->enableTrayIconCheckBox, &QCheckBox::toggled, ui->closeToTrayCheckBox, &QCheckBox::setEnabled);
     ui->closeToTrayCheckBox->setEnabled(ui->enableTrayIconCheckBox->isChecked());
 }
 
@@ -142,11 +142,9 @@ void PrefDialog::showEvent(QShowEvent* event) {
 
     Settings* settings = Settings::instance();
 
-    // Apply screen capture hiding when dialog is shown
-    if (settings->hideFromScreenCapture()) {
-        HWND hwnd = reinterpret_cast<HWND>(this->winId());
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    }
+    SetWindowDisplayAffinity(
+        reinterpret_cast<HWND>(winId()), settings->hideFromScreenCapture() ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE
+    );
 
     // Apply randomized title when dialog is shown
     if (settings->randomizeWindowTitles()) {
@@ -155,6 +153,7 @@ void PrefDialog::showEvent(QShowEvent* event) {
 }
 
 void PrefDialog::updateAutohideList() {
+    QSignalBlocker blocker(ui->autohideListWidget);
     ui->autohideListWidget->clear();
 
     QStringList entries = settings->autohideList();
@@ -169,6 +168,7 @@ void PrefDialog::updateAutohideList() {
 void PrefDialog::addAutohideEntry(const QString& entry) {
     QListWidgetItem* item = new QListWidgetItem(entry);
     item->setFlags(item->flags() | Qt::ItemIsEditable);
+    item->setData(Qt::UserRole, entry);
     ui->autohideListWidget->addItem(item);
 }
 
@@ -194,33 +194,16 @@ void PrefDialog::onAutohideAddClicked() {
         return;
     }
 
-    // Check if entry already exists
-    QStringList allEntries = settings->autohideList();
-
-    if (allEntries.contains(entry, Qt::CaseInsensitive)) {
+    if (getAllAutohideEntries().contains(entry, Qt::CaseInsensitive)) {
         QMessageBox::information(
             this, "Duplicate Entry", QString("The entry '%1' already exists in the list.").arg(entry)
         );
         return;
     }
 
-    // Add to settings
-    allEntries.append(entry);
-    settings->setAutohideList(allEntries);
-
-    // Update the display
-    updateAutohideList();
-
-    // Clear the line edit
+    addAutohideEntry(entry);
+    ui->autohideListWidget->setCurrentRow(ui->autohideListWidget->count() - 1);
     ui->autohideFileNameLineEdit->clear();
-
-    // Select the new item
-    for (int i = 0; i < ui->autohideListWidget->count(); ++i) {
-        if (ui->autohideListWidget->item(i)->text() == entry) {
-            ui->autohideListWidget->setCurrentRow(i);
-            break;
-        }
-    }
 }
 
 void PrefDialog::onAutohideSelectFileClicked() {
@@ -238,20 +221,7 @@ void PrefDialog::onAutohideRemoveClicked() {
         return;
     }
 
-    QListWidgetItem* item = ui->autohideListWidget->item(currentRow);
-    if (!item) {
-        return;
-    }
-
-    QString entryToRemove = item->text();
-
-    // Remove from settings
-    QStringList allEntries = settings->autohideList();
-    allEntries.removeAll(entryToRemove);
-    settings->setAutohideList(allEntries);
-
-    // Update the display
-    updateAutohideList();
+    delete ui->autohideListWidget->takeItem(currentRow);
 }
 
 void PrefDialog::onAutohideItemChanged(QListWidgetItem* item) {
@@ -260,30 +230,32 @@ void PrefDialog::onAutohideItemChanged(QListWidgetItem* item) {
     }
 
     QString newText = item->text().trimmed();
-
-    // Validate the new text
-    if (newText.isEmpty()) {
-        QMessageBox::warning(this, "Invalid Entry", "Entry cannot be empty.");
-        return;
-    }
-
-    // Check for duplicates
-    QStringList currentEntries = getAllAutohideEntries();
-    int duplicateCount = 0;
-    for (const QString& entry : currentEntries) {
-        if (entry.compare(newText, Qt::CaseInsensitive) == 0) {
-            duplicateCount++;
+    QString previousText = item->data(Qt::UserRole).toString();
+    bool duplicate = false;
+    for (int i = 0; i < ui->autohideListWidget->count(); ++i) {
+        const QListWidgetItem* other = ui->autohideListWidget->item(i);
+        if (other != item && other->text().trimmed().compare(newText, Qt::CaseInsensitive) == 0) {
+            duplicate = true;
+            break;
         }
     }
 
-    if (duplicateCount > 1) {
-        QMessageBox::warning(
-            this, "Duplicate Entry", QString("The entry '%1' already exists in the list.").arg(newText)
-        );
-        updateAutohideList();
+    if (newText.isEmpty() || duplicate) {
+        {
+            QSignalBlocker blocker(ui->autohideListWidget);
+            item->setText(previousText);
+        }
+        if (newText.isEmpty()) {
+            QMessageBox::warning(this, "Invalid Entry", "Entry cannot be empty.");
+        } else {
+            QMessageBox::warning(
+                this, "Duplicate Entry", QString("The entry '%1' already exists in the list.").arg(newText)
+            );
+        }
         return;
     }
 
-    // Update settings with current list
-    settings->setAutohideList(currentEntries);
+    QSignalBlocker blocker(ui->autohideListWidget);
+    item->setText(newText);
+    item->setData(Qt::UserRole, newText);
 }

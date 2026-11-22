@@ -7,6 +7,9 @@
 AboutDialog::AboutDialog(QWidget* parent, QString version) : QDialog(parent), ui(new Ui::AboutDialog) {
     ui->setupUi(this);
     ui->titleLabel->setText("Evanesco " + version);
+    connect(Settings::instance(), &Settings::hideFromScreenCaptureChanged, this, [this](bool enabled) {
+        SetWindowDisplayAffinity(reinterpret_cast<HWND>(winId()), enabled ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    });
 }
 
 AboutDialog::~AboutDialog() {
@@ -18,11 +21,9 @@ void AboutDialog::showEvent(QShowEvent* event) {
 
     Settings* settings = Settings::instance();
 
-    // Apply screen capture hiding when dialog is shown
-    if (settings->hideFromScreenCapture()) {
-        HWND hwnd = reinterpret_cast<HWND>(this->winId());
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    }
+    SetWindowDisplayAffinity(
+        reinterpret_cast<HWND>(winId()), settings->hideFromScreenCapture() ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE
+    );
 
     // Apply randomized title when dialog is shown
     if (settings->randomizeWindowTitles()) {

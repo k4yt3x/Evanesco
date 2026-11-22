@@ -18,6 +18,7 @@
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QModelIndex>
+#include <QPair>
 #include <QPushButton>
 #include <QSet>
 #include <QShowEvent>
@@ -41,7 +42,6 @@ struct ProcessInfo {
     QString architecture;
     QIcon icon;
     QString executablePath;
-    HWND windowHandle;
 };
 
 struct WindowInfo {
@@ -100,13 +100,6 @@ class MainWindow : public QMainWindow {
     QList<WindowInfo> allWindows;
     QList<ProcessInfo> allProcesses;
 
-    // Result structure for operations
-    struct OperationResults {
-        int successCount = 0;
-        int failureCount = 0;
-        QStringList failedItems;
-    };
-
     // Sort state for table restoration
     struct SortState {
         bool wasEnabled = false;
@@ -114,22 +107,11 @@ class MainWindow : public QMainWindow {
         Qt::SortOrder order = Qt::AscendingOrder;
     };
 
-    // Initialization methods
-    void initializeWindow();
-    void setupTables();
-    void setupRefreshTimer();
-    void connectSignals();
-    void configureUI();
-    void setupKeyboardShortcuts();
-    void setupTooltips();
-    void setupRefreshIntervalSpinBox();
-    void setupSystemTrayIcon();
     void createTrayIcon();
 
     // Table setup methods
     void setupWindowsTable();
     void setupProcessesTable();
-    void configureTableBehavior(QTableWidget* table);
 
     // Window operation methods
     void performWindowOperation(bool hideOperation);
@@ -165,37 +147,22 @@ class MainWindow : public QMainWindow {
     void filterProcessesTable(const QString& filterText);
     void applyWindowsFilter();
     void applyProcessesFilter();
-    void preserveSelectionDuringRefresh();
-    QSet<HWND> getSelectedWindowHandles() const;
+    QSet<QPair<quintptr, DWORD>> getSelectedWindowHandles() const;
     QSet<DWORD> getSelectedProcessPIDs() const;
-    void restoreWindowSelection(const QSet<HWND>& selectedHandles);
+    void restoreWindowSelection(const QSet<QPair<quintptr, DWORD>>& selectedHandles);
     void restoreProcessSelection(const QSet<DWORD>& selectedPIDs);
     SortState captureSortState(const QTableWidget* table) const;
-    void temporarilyDisableSorting(QTableWidget* table) const;
     void restoreSortState(QTableWidget* table, const SortState& sortState) const;
-
-    // Table population methods
-    void populateWindowsTable(QTableWidget* table);
-    void populateProcessesTable(QTableWidget* table);
-    void addWindowToTable(QTableWidget* table, int row, const WindowInfo& window);
-    void addProcessToTable(QTableWidget* table, int row, const ProcessInfo& process);
-    QTableWidgetItem* createReadOnlyItem(const QString& text = QString()) const;
 
     // Data collection methods
     QList<ProcessInfo> getRunningProcesses();
     QList<WindowInfo> getRunningWindows();
-    bool shouldSkipProcess(DWORD pid) const;
-    std::optional<ProcessInfo> createProcessInfo(const PROCESSENTRY32& pe32);
     QIcon getProcessIcon(const QString& executablePath);
-    static bool shouldIncludeWindow(HWND hwnd);
-    static std::optional<WindowInfo> createWindowInfo(HWND hwnd);
-    static QIcon getWindowIcon(DWORD pid);
 
     // Utility methods
     QTableWidget* getCurrentTable() const;
     bool isWindowsTabActive() const;
     void setRowBackgroundColor(QTableWidget* table, int row, const QColor& color);
-    void updateRowColors();
 
     // Static callback for EnumWindows
     static BOOL CALLBACK EnumWindowsCallback(HWND hwnd, LPARAM lParam);

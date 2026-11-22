@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Command-line recipes build and deploy a runnable application with its dependencies, run tests, and package the installer without Qt Creator.
+
+### Changed
+
+- **Breaking:** Successful command-line operations no longer print progress text to standard output; use the exit code to check success.
+- Unhide restores the display affinity a window had before Evanesco hid it, when that value was recorded.
+- Automatic refresh accepts intervals from 0.1 to 3600 seconds, and the maximum window-creation wait is 60 seconds; invalid saved values use the defaults.
+- Elevated instances refuse randomized DLL filenames, which otherwise stage injected code in a temporary directory.
+
+### Fixed
+
+- Hiding one window no longer hides other windows in the same process, and operations report partial failures instead of success when some windows fail.
+- Window operations no longer free memory that a timed-out target thread may still use or run the payload's window code during DLL loading.
+- Concurrent operations no longer overwrite each other's parameters.
+- Command-line operations honor the target taskbar-icon preference, report errors on standard error, and work without a GUI platform plugin.
+- Installation and randomized payload copies work with non-ASCII paths.
+- The build and installer include both x86 and x64 payloads.
+- Installer upgrades preserve existing portable preferences instead of deleting the entire installation directory.
+- Automatic hiding keeps the interface responsive while waiting for or hiding windows and while being disabled; removing a list entry cancels queued hides.
+- Automatic hiding reports watcher failures, retains live worker threads during shutdown, matches relative paths at directory boundaries, and recognizes tool windows.
+- Automatic hiding skips stale process detections instead of hiding an unrelated process whose ID was reused.
+- Cancel in Preferences discards unapplied autohide-list edits; Unhide restores pre-existing taskbar styles.
+- Window and process icons are centered in their table cells.
+
 ## [1.4.0] - 2025-09-13
 
 ### Added

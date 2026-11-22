@@ -1,36 +1,34 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
 
 namespace IpcUtils {
 
-// Operation parameters structure for shared memory
-struct OperationParams {
-    // Bit 0: operation (0=hide, 1=unhide), Bit 1: hideTaskbarIcon (0=false, 1=true)
-    uint32_t flags;
+constexpr uint32_t kProtocolVersion = 1;
+
+enum class Target : uint32_t {
+    Window = 1,
+    Process = 2
+};
+enum class Operation : uint32_t {
+    Hide = 1,
+    Unhide = 2
 };
 
-// Bit masks for flags
-// Bit 0
-constexpr uint32_t kOperationMask = 0x1;
-// Bit 1
-constexpr uint32_t kHideTaskbarIconMask = 0x2;
+// This structure is copied into the target process and read back after the remote thread exits.
+// Keep its layout independent of pointer size so the same request works in x86 and x64 targets.
+struct OperationParams {
+    uint32_t version;
+    Target target;
+    Operation operation;
+    uint32_t hideTaskbarIcon;
+    uint32_t processId;
+    uint32_t succeeded;
+    uint32_t failed;
+    uint32_t errorCode;
+    uint64_t windowHandle;
+};
 
-// Operation types
-constexpr uint32_t kOperationHide = 0;
-constexpr uint32_t kOperationUnhide = 1;
-
-// Helper functions for flag operations
-void setOperationFlag(uint32_t& flags, bool isUnhide);
-void setHideTaskbarIconFlag(uint32_t& flags, bool hideTaskbarIcon);
-bool getOperationFlag(uint32_t flags);
-bool getHideTaskbarIconFlag(uint32_t flags);
-uint32_t getOperationType(uint32_t flags);
-
-// Utility functions
-bool isValidFlags(uint32_t flags);
-uint32_t createFlags(bool isUnhide, bool hideTaskbarIcon);
-std::string flagsToString(uint32_t flags);
+static_assert(sizeof(OperationParams) == 40, "Unexpected IPC structure layout");
 
 }  // namespace IpcUtils

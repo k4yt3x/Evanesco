@@ -10,6 +10,10 @@ class Settings : public QObject {
    public:
     static Settings* instance();
 
+    static constexpr double kMinRefreshIntervalSeconds = 0.1;
+    static constexpr double kMaxRefreshIntervalSeconds = 3600.0;
+    static constexpr int kMaxWindowCreationWaitMs = 60000;
+
     // General settings
     bool autoRefresh() const;
     void setAutoRefresh(bool enabled);

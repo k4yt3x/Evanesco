@@ -2,85 +2,42 @@
 
 #include <windows.h>
 
-#include "randutils.h"
+#include <QDebug>
+#include <QDir>
+#include <QUuid>
 
-TempFile::TempFile(const std::string& sourcePath, const std::string& extension) : isValid_(false), released_(false) {
-    tempPath_ = createTempFilePath(extension);
-    if (tempPath_.empty()) {
-        errorMessage_ = "Failed to create temporary file path";
+TempFile::TempFile(const QString& sourcePath) {
+    wchar_t directory[32768];
+    DWORD length = GetTempPathW(32768, directory);
+    if (!length || length >= 32768) {
+        m_errorCode = GetLastError();
         return;
     }
 
-    if (!copyFile(sourcePath, tempPath_)) {
-        errorMessage_ = "Failed to copy file to temporary location";
-        tempPath_.clear();
-        return;
-    }
-
-    isValid_ = true;
-}
-
-TempFile::TempFile(TempFile&& other) noexcept
-    : tempPath_(std::move(other.tempPath_)),
-      isValid_(other.isValid_),
-      released_(other.released_),
-      errorMessage_(std::move(other.errorMessage_)) {
-    // Mark the moved-from object as released to prevent cleanup
-    other.released_ = true;
-}
-
-TempFile& TempFile::operator=(TempFile&& other) noexcept {
-    if (this != &other) {
-        // Clean up current file if needed
-        if (isValid_ && !released_ && !tempPath_.empty()) {
-            deleteFile(tempPath_);
+    const QString source = QDir::toNativeSeparators(sourcePath);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        m_path = QDir(QString::fromWCharArray(directory, length))
+                     .filePath("Evanesco-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".dll");
+        const QString destination = QDir::toNativeSeparators(m_path);
+        if (CopyFileW(
+                reinterpret_cast<LPCWSTR>(source.utf16()), reinterpret_cast<LPCWSTR>(destination.utf16()), TRUE
+            )) {
+            m_valid = true;
+            return;
         }
-
-        // Move data from other
-        tempPath_ = std::move(other.tempPath_);
-        isValid_ = other.isValid_;
-        released_ = other.released_;
-        errorMessage_ = std::move(other.errorMessage_);
-
-        // Mark the moved-from object as released
-        other.released_ = true;
+        m_errorCode = GetLastError();
+        if (m_errorCode != ERROR_FILE_EXISTS && m_errorCode != ERROR_ALREADY_EXISTS) {
+            break;
+        }
     }
-    return *this;
+    m_path.clear();
 }
 
 TempFile::~TempFile() {
-    if (isValid_ && !released_ && !tempPath_.empty()) {
-        deleteFile(tempPath_);
+    if (m_valid && m_remove) {
+        const QString path = QDir::toNativeSeparators(m_path);
+        if (!DeleteFileW(reinterpret_cast<LPCWSTR>(path.utf16()))) {
+            qWarning() << "Could not remove temporary payload" << path << GetLastError();
+        }
     }
-}
-
-void TempFile::release() {
-    released_ = true;
-}
-
-std::string TempFile::getTempDirectory() {
-    char tempPath[MAX_PATH];
-    DWORD result = GetTempPathA(MAX_PATH, tempPath);
-    if (result == 0 || result > MAX_PATH) {
-        return "";
-    }
-    return std::string(tempPath);
-}
-
-std::string TempFile::createTempFilePath(const std::string& extension) {
-    std::string tempDir = getTempDirectory();
-    if (tempDir.empty()) {
-        return "";
-    }
-
-    std::string filename = RandUtils::generateRandomFilename(extension);
-    return tempDir + filename;
-}
-
-bool TempFile::copyFile(const std::string& sourcePath, const std::string& destPath) {
-    return CopyFileA(sourcePath.c_str(), destPath.c_str(), FALSE) != 0;
-}
-
-bool TempFile::deleteFile(const std::string& filePath) {
-    return DeleteFileA(filePath.c_str()) != 0;
 }

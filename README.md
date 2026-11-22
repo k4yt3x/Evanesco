@@ -1,65 +1,69 @@
-# 👁️‍🗨️ Evanesco
+# Evanesco
 
-Hide any window from screen capture on Windows.
+Hide Windows application windows from supported screen-capture tools while sharing your desktop.
 
-[Demo Video](https://github.com/user-attachments/assets/cd4cb072-0137-4d7b-ba56-bc21c1c269a5)
+[Demo video](https://github.com/user-attachments/assets/cd4cb072-0137-4d7b-ba56-bc21c1c269a5)
 
-## Description
-
-This lightweight utility allows you to easily hide any window on your system from screenshots, screen recording, screen sharing, malware, anti-cheat, and other tools. Here are some examples:
-
-- OBS Studio
-- Snipping Tool (Win+Shift+S)
-- Microsoft Teams
-- Discord
-- Zoom
-- …
-
-In case you're wondering, the name "Evanesco" means "disappear" in Latin. I wanted to use a more descriptive name, but I just couldn't resist using the chant of the [invisibility spell](https://bg3.wiki/wiki/Invisibility_(spell)) from Baldur's Gate 3. While the third-person, singular, present, imperative form "Evanesce" is technically more grammatically correct, I'm leaving it as "Evanesco" as it is more interesting to align with the chant of the spell.
+Evanesco uses Windows' `WDA_EXCLUDEFROMCAPTURE` display affinity to keep selected windows out of many ordinary screenshots, recordings, and screen shares, including common Zoom and Discord desktop shares. **Check the preview in the application you are sharing with.** This is not a security feature: Windows does not guarantee protection against every capture method, malware, or anti-cheat software. Evanesco runs on x64 Windows and supports x86 and x64 target processes. Exclusion requires Windows 10 version 2004 or later; older releases treat the affinity as `WDA_MONITOR`, which can show an empty window instead of excluding it.
 
 ## Usage
 
-> [!TIP]
-> - You may want to run Evanesco with administrator privileges so you can hide other windows that are running with administrator privileges.
-> - You can easily test if a target window has been hidden by previewing a screenshot with Windows' built-in Snipping Tool (`Ctrl+Shift+S`).
-> - You can hide `explorer.exe` to hide the taskbar and the desktop.
-> - You can use `Ctrl+A` to select all windows or processes in the tables.
+1. [Download a release](https://github.com/k4yt3x/Evanesco/releases/latest). Install it or unpack the portable ZIP, keeping `Evanesco.exe`, `Invisibilis32.dll`, and `Invisibilis64.dll` together.
+2. Run `Evanesco.exe`. If the target is elevated, you may also need to run Evanesco as administrator.
+3. Select one or more entries in the **Windows** tab to affect just those windows, or in **Processes** to affect every top-level window owned by each selected process. Select multiple entries with Shift or Ctrl.
+4. Click **Hide** or **Unhide**. The option to hide target taskbar icons is in Preferences. Unhide restores the taskbar style and display affinity recorded when Evanesco hid a window. For windows hidden by an older release, Unhide clears the affinity to `WDA_NONE`.
 
-1. [Download](https://github.com/k4yt3x/Evanesco/releases/latest) and install Evanesco. You can either:
-    - use the installer (named `EvanescoUserSetup-*-x64.exe`) to install Evanesco onto your system, or
-    - use the portable version (named `Evanesco-*-x64.zip`) to run Evanesco without installation.
-2. Double-click the `Evanesco.exe` file or the desktop icon to launch the GUI application.
-3. Click to select the windows or processes owning the windows you want to hide. You can press and hold `Shift` to select multiple continuous processes or press and hold `Ctrl` to select multiple individual processes.
-4. Press the `Hide` button to hide the windows or the `Unhide` button to unhide the windows.
+For portable preferences, create an empty `Evanesco.ini` beside the executable before launching it; otherwise preferences are stored in your user profile. Qt stores the General preferences group as `[%General]` in that INI file.
 
-You can also use Evanesco from the command line:
+**Elevation:** Injected DLLs run with the target's privileges. If you must run Evanesco as administrator, use a copy installed in an administrator-protected directory and do not enable randomized DLL filenames, which use a temporary directory. The default per-user installation is writable by the user and is not a trusted location for an elevated copy.
+
+For a quick check, preview a screenshot with Windows' Snipping Tool (`Win+Shift+S`). Hiding a process does not change windows owned by its child processes; those processes must be selected separately. In Preferences, automatic refresh accepts 0.1–3600 seconds, and autohide can wait at most 60 seconds for new windows. Removing an autohide entry or disabling autohide cancels queued work, but a hide already in progress may still finish afterward.
+
+### Command line
 
 ```console
-Hide windows from screen capture and recording.
-
-Usage:
-    evanesco [hide|unhide] --process <processId>
-    evanesco [hide|unhide] --window <windowHandle>
-    evanesco (Without arguments to launch the GUI)
-
-Examples:
-    evanesco hide --process 1234
-    evanesco unhide --window 12AB34
+Evanesco.exe hide --process 1234
+Evanesco.exe unhide --window 12AB34
 ```
 
-## How It Works
+Process IDs are decimal; window handles are hexadecimal. The CLI returns exit code 0 on success and 1 on failure, printing errors to standard error. A successful operation is silent. Run without arguments to open the GUI. The CLI honors the saved **Hide target taskbar icons** setting and does not need a Qt GUI platform plugin.
 
-TL;DR: DLL injection + `SetWindowDisplayAffinity`.
+### Upgrading from 1.4.x
 
-Windows provides the [`SetWindowDisplayAffinity`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) function to allow applications to specify where the content of their windows can be displayed. Calling this function with the handle of the window we want to hide from screen captures and the display affinity set to `WDA_EXCLUDEFROMCAPTURE` will cause the window to be transparent and invisible to screen capture software.
+Scripts that relied on progress text on standard output should check the exit code instead; failures are reported on standard error. Unhide now restores any affinity saved when Evanesco hid the window, so a window that was already restricted before Hide may still be restricted afterward. Include both payload DLLs when distributing a portable build.
 
-However, there is a security restriction where the `SetWindowDisplayAffinity` function can only be called by the process that owns the window, which means we cannot simply write an application that enumerates all windows and calls `SetWindowDisplayAffinity` to hide the windows. The call originate from the process that owns those windows.
+## How it works
 
-Evanesco bypasses this restriction by injecting a DLL into the target process that owns the window we want to hide. The injected DLL then calls the `SetWindowDisplayAffinity` function from within that process. While the first version of Evanesco (1.0.0) used shellcode injection, later versions switched to DLL injection to provide additional functionalities.
+Windows requires `SetWindowDisplayAffinity` to be called from the process that owns the window. Evanesco loads the matching x86 or x64 Invisibilis DLL into that process, then calls an exported function outside `DllMain` with a request for one window or the process's windows. The DLL reports the outcome and unloads after the operation. Requests use distinct memory in the target process; they do not share a named mapping. Evanesco does not bypass processes that prohibit injection, and an operation that times out may finish later rather than being forcibly terminated.
+
+## Build and test
+
+On Windows, install CMake, Ninja, a Qt 6.5+ x64 LLVM-MinGW kit, and an llvm-mingw toolchain containing both x64 `clang++` and `i686-w64-mingw32-clang++`. With [Just](https://just.systems/) installed, run these recipes from the repository root:
+
+```powershell
+just build       # compile and deploy a runnable application to build/deploy
+just test        # run integration tests in a separate build directory
+just deploy      # same build-and-deploy workflow
+just installer   # build the Inno Setup installer in build/installer
+```
+
+Run **`build/deploy/Evanesco.exe`**. The compiler outputs in `build/just-release` or `build/manual-release` are not standalone; opening them directly can report missing DLLs such as `libc++.dll`.
+
+The recipes default to `C:/Qt/6.12.0/llvm-mingw_64`, `C:/Qt/Tools/llvm-mingw2217_64`, and `C:/Program Files (x86)/Inno Setup 6/ISCC.exe`. Set `EVANESCO_QT_ROOT`, `EVANESCO_LLVM_MINGW_ROOT`, or `EVANESCO_ISCC` to use other installations. Release and test builds use separate `build/just-release` and `build/just-test` directories, so they do not change a Qt Creator or manual CMake cache.
+
+Alternatively, configure CMake directly with a matching toolchain and Qt kit (choose a new build directory if one already has a different compiler cached):
+
+```powershell
+$env:PATH = "C:\path\to\llvm-mingw\bin;C:\path\to\Qt\llvm-mingw_64\bin;$env:PATH"
+cmake -S . -B build/manual-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF `
+  -DCMAKE_CXX_COMPILER="C:/path/to/llvm-mingw/bin/clang++.exe" `
+  -DCMAKE_PREFIX_PATH="C:/path/to/Qt/llvm-mingw_64"
+cmake --build build/manual-release --parallel
+cmake --install build/manual-release --prefix build/deploy
+```
+
+`build/deploy` contains the application, both architecture-specific DLLs, and the deployed Qt runtime. The installer reads that directory. To run integration tests, configure with `-DBUILD_TESTING=ON`, build, then run `ctest --test-dir build/manual-release --output-on-failure` in an interactive Windows desktop session. Tests launch their own x86 and x64 windows and use isolated preferences.
 
 ## License
 
-This project is licensed under [GNU GPL version 3](https://www.gnu.org/licenses/gpl-3.0.txt).\
-Copyright (C) 2025 K4YT3X.
-
-![AGPLv3](https://www.gnu.org/graphics/gplv3-127x51.png)
+[GNU GPL version 3](https://www.gnu.org/licenses/gpl-3.0.txt). Copyright (C) 2025 K4YT3X.

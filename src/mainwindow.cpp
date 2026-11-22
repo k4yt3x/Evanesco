@@ -4,6 +4,10 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QMenu>
+#include <QPainter>
+#include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QStyledItemDelegate>
 
 #include "aboutdialog.h"
 #include "prefdialog.h"
@@ -12,6 +16,40 @@
 #include "settings.h"
 #include "version.h"
 #include "windowhider.h"
+
+namespace {
+class CenteredIconDelegate final : public QStyledItemDelegate {
+   public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        QStyleOptionViewItem cell(option);
+        initStyleOption(&cell, index);
+        const QIcon icon = cell.icon;
+        cell.icon = QIcon();
+        cell.features &= ~QStyleOptionViewItem::HasDecoration;
+
+        const QWidget* widget = cell.widget;
+        QStyle* style = widget ? widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &cell, painter, widget);
+        if (icon.isNull()) {
+            return;
+        }
+
+        QIcon::Mode mode = QIcon::Normal;
+        if (!(cell.state & QStyle::State_Enabled)) {
+            mode = QIcon::Disabled;
+        } else if (cell.state & QStyle::State_Selected) {
+            mode = QIcon::Selected;
+        }
+        const QSize iconSize = cell.decorationSize.boundedTo(cell.rect.size());
+        const QRect iconRect = QStyle::alignedRect(cell.direction, Qt::AlignCenter, iconSize, cell.rect);
+        painter->save();
+        icon.paint(painter, iconRect, Qt::AlignCenter, mode, cell.state & QStyle::State_Open ? QIcon::On : QIcon::Off);
+        painter->restore();
+    }
+};
+}  // namespace
 
 // Define the constant for hidden window background color
 const QColor MainWindow::kHiddenWindowBackgroundColor(128, 0, 128, 100);
@@ -279,15 +317,17 @@ void MainWindow::onEnableTrayIconChanged(bool enabled) {
 }
 
 void MainWindow::onHideTaskbarIconChanged(bool enabled) {
-    Qt::WindowFlags flags = this->windowFlags();
-    if (enabled) {
-        flags |= Qt::Tool;
-    } else {
-        flags &= ~Qt::Tool;
+    Qt::WindowFlags flags = windowFlags();
+    flags &= ~Qt::WindowType_Mask;
+    flags |= enabled ? Qt::Tool : Qt::Window;
+    if (flags == windowFlags()) {
+        return;
     }
-    this->setWindowFlags(flags);
-    // Re-show the window to apply flag changes
-    this->show();
+    bool wasVisible = isVisible();
+    setWindowFlags(flags);
+    if (wasVisible) {
+        show();
+    }
 }
 
 void MainWindow::iconActivated(QSystemTrayIcon::ActivationReason reason) {
@@ -356,13 +396,14 @@ void MainWindow::showNotification(const QString& title, const QString& message) 
 void MainWindow::setupWindowsTable() {
     // Set up table columns
     ui->windowsTableWidget->setColumnCount(5);
+    ui->windowsTableWidget->setItemDelegateForColumn(0, new CenteredIconDelegate(ui->windowsTableWidget));
 
     QStringList headers;
     headers << "Icon" << "Window Title" << "Handle" << "PID" << "Architecture";
     ui->windowsTableWidget->setHorizontalHeaderLabels(headers);
 
     // Set column widths
-    ui->windowsTableWidget->setColumnWidth(0, 0);    // Icon column
+    ui->windowsTableWidget->setColumnWidth(0, 40);   // Icon column
     ui->windowsTableWidget->setColumnWidth(1, 370);  // Window Title column
     ui->windowsTableWidget->setColumnWidth(2, 80);   // Handle column
     ui->windowsTableWidget->setColumnWidth(3, 80);   // PID column
@@ -376,13 +417,14 @@ void MainWindow::setupWindowsTable() {
 void MainWindow::setupProcessesTable() {
     // Set up table columns
     ui->processesTableWidget->setColumnCount(4);
+    ui->processesTableWidget->setItemDelegateForColumn(0, new CenteredIconDelegate(ui->processesTableWidget));
 
     QStringList headers;
     headers << "Icon" << "Process Name" << "PID" << "Architecture";
     ui->processesTableWidget->setHorizontalHeaderLabels(headers);
 
     // Set column widths
-    ui->processesTableWidget->setColumnWidth(0, 0);    // Icon column
+    ui->processesTableWidget->setColumnWidth(0, 40);   // Icon column
     ui->processesTableWidget->setColumnWidth(1, 250);  // Process Name column
     ui->processesTableWidget->setColumnWidth(2, 80);   // PID column
     ui->processesTableWidget->setColumnWidth(3, 100);  // Architecture column
@@ -397,7 +439,10 @@ void MainWindow::performWindowOperation(bool hideOperation) {
     if (selectedRows.isEmpty()) {
         QString operationName = hideOperation ? "hide" : "unhide";
         QMessageBox::warning(
-            this, "No Selection", QString("Please select one or more windows to %1.").arg(operationName)
+            this,
+            "No Selection",
+            QString("Please select one or more %1 to %2.")
+                .arg(isWindowsTabActive() ? "windows" : "processes", operationName)
         );
         return;
     }
@@ -422,7 +467,9 @@ void MainWindow::hideAllWindows() {
 
     int rowCount = currentTable->rowCount();
     if (rowCount == 0) {
-        QMessageBox::information(this, "No Windows", "No windows available to hide.");
+        QMessageBox::information(
+            this, "No Targets", QString("No %1 available to hide.").arg(isWindowsTabActive() ? "windows" : "processes")
+        );
         return;
     }
 
@@ -446,7 +493,11 @@ void MainWindow::unhideAllWindows() {
 
     int rowCount = currentTable->rowCount();
     if (rowCount == 0) {
-        QMessageBox::information(this, "No Windows", "No windows available to unhide.");
+        QMessageBox::information(
+            this,
+            "No Targets",
+            QString("No %1 available to unhide.").arg(isWindowsTabActive() ? "windows" : "processes")
+        );
         return;
     }
 
@@ -496,9 +547,10 @@ WindowOperationInfo MainWindow::extractWindowInfo(int row) {
 
     if (isWindowsTabActive()) {
         QTableWidgetItem* handleItem = ui->windowsTableWidget->item(row, 2);
+        QTableWidgetItem* pidItem = ui->windowsTableWidget->item(row, 3);
         QTableWidgetItem* titleItem = ui->windowsTableWidget->item(row, 1);
 
-        if (!handleItem || !titleItem) {
+        if (!handleItem || !pidItem || !titleItem) {
             info.errorMessage = "Window data missing";
             return info;
         }
@@ -518,7 +570,12 @@ WindowOperationInfo MainWindow::extractWindowInfo(int row) {
             return info;
         }
 
-        GetWindowThreadProcessId(info.hwnd, &info.pid);
+        bool pidOk = false;
+        DWORD listedPid = pidItem->text().toULong(&pidOk);
+        if (!pidOk || listedPid == 0 || !GetWindowThreadProcessId(info.hwnd, &info.pid) || info.pid != listedPid) {
+            info.errorMessage = "Window now belongs to another process; refresh the list";
+            return info;
+        }
         info.isValid = true;
     } else {
         QTableWidgetItem* pidItem = ui->processesTableWidget->item(row, 2);
@@ -564,14 +621,16 @@ void MainWindow::performSingleWindowOperation(
     bool success = false;
 
     Settings* settings = Settings::instance();
-    bool hideTaskbarIcon = settings->hideTargetTaskbarIcons();
+    WindowHider::Options options;
+    options.hideTaskbarIcon = settings->hideTargetTaskbarIcons();
+    options.randomizeDllFileName = settings->randomizeDllFileName();
 
     if (isWindowsTabActive()) {
-        success = hideOperation ? WindowHider::HideWindow(info.hwnd, hideTaskbarIcon, &errorMsg)
-                                : WindowHider::UnhideWindow(info.hwnd, hideTaskbarIcon, &errorMsg);
+        success = hideOperation ? WindowHider::HideWindow(info.hwnd, options, &errorMsg, info.pid)
+                                : WindowHider::UnhideWindow(info.hwnd, options, &errorMsg, info.pid);
     } else {
-        success = hideOperation ? WindowHider::HideProcessWindows(info.pid, hideTaskbarIcon, &errorMsg)
-                                : WindowHider::UnhideProcessWindows(info.pid, hideTaskbarIcon, &errorMsg);
+        success = hideOperation ? WindowHider::HideProcessWindows(info.pid, options, &errorMsg)
+                                : WindowHider::UnhideProcessWindows(info.pid, options, &errorMsg);
     }
 
     if (success) {
@@ -589,7 +648,7 @@ void MainWindow::performSingleWindowOperation(
         failureCount++;
         failedProcesses.append(info.processName);
         QString operationName = hideOperation ? "hide" : "unhide";
-        failureReasons.append(errorMsg.isEmpty() ? QString("Failed to %1 window").arg(operationName) : errorMsg);
+        failureReasons.append(errorMsg.isEmpty() ? QString("Failed to %1 target").arg(operationName) : errorMsg);
     }
 }
 
@@ -602,11 +661,12 @@ void MainWindow::showOperationResult(
 ) {
     QString operationName = hideOperation ? "hide" : "unhide";
     QString operationNamePast = hideOperation ? "hidden" : "unhidden";
+    QString targetName = isWindowsTabActive() ? "window(s)" : "process(es)";
 
     if (failureCount == 0) {
         // Success case - only show in status bar
-        QString statusMessage = QString("Successfully %1 %2 window(s)!").arg(operationNamePast).arg(successCount);
-        // Show for 5 seconds
+        QString statusMessage =
+            QString("Successfully %1 %2 %3!").arg(operationNamePast).arg(successCount).arg(targetName);
         statusBar()->showMessage(statusMessage, kStatusMessageTimeout);
         return;
     }
@@ -626,16 +686,18 @@ void MainWindow::showOperationResult(
     if (successCount > 0) {
         statusMessage =
             QString("Partial success: %1 %2, %3 failed").arg(successCount).arg(operationNamePast).arg(failureCount);
-        QString message = QString("%1 %2 window(s), failed to %3 %4 window(s):\n\n")
+        QString message = QString("%1 %2 %3, failed to %4 %5 %3:\n\n")
                               .arg(operationNamePast.at(0).toUpper() + operationNamePast.mid(1))
                               .arg(successCount)
+                              .arg(targetName)
                               .arg(operationName)
                               .arg(failureCount);
         statusBar()->showMessage(statusMessage, kStatusMessageTimeout);
         QMessageBox::warning(this, "Partial Success", message + failureDetails);
     } else {
-        statusMessage = QString("Failed to %1 %2 window(s)").arg(operationName).arg(failureCount);
-        QString message = QString("Failed to %1 the following windows:\n\n").arg(operationName);
+        statusMessage = QString("Failed to %1 %2 %3").arg(operationName).arg(failureCount).arg(targetName);
+        QString message = QString("Failed to %1 the following %2:\n\n")
+                              .arg(operationName, isWindowsTabActive() ? "windows" : "processes");
         statusBar()->showMessage(statusMessage, kStatusMessageTimeout);
         QMessageBox::critical(this, "Operation Failed", message + failureDetails);
     }
@@ -652,7 +714,7 @@ void MainWindow::refreshCurrentTable() {
 void MainWindow::refreshWindowsList() {
     // Store current selection before refresh
     QTableWidget* table = ui->windowsTableWidget;
-    QSet<HWND> selectedHandles = getSelectedWindowHandles();
+    QSet<QPair<quintptr, DWORD>> selectedHandles = getSelectedWindowHandles();
     SortState sortState = captureSortState(table);
 
     // Get windows list and cache it
@@ -683,8 +745,8 @@ void MainWindow::refreshProcessList() {
     restoreSortState(table, sortState);
 }
 
-QSet<HWND> MainWindow::getSelectedWindowHandles() const {
-    QSet<HWND> selectedHandles;
+QSet<QPair<quintptr, DWORD>> MainWindow::getSelectedWindowHandles() const {
+    QSet<QPair<quintptr, DWORD>> selectedHandles;
     QTableWidget* table = ui->windowsTableWidget;
     QModelIndexList selectedRows = table->selectionModel()->selectedRows();
 
@@ -693,12 +755,14 @@ QSet<HWND> MainWindow::getSelectedWindowHandles() const {
         if (row < table->rowCount()) {
             // Handle is in column 2
             QTableWidgetItem* handleItem = table->item(row, 2);
-            if (handleItem) {
-                QString handleText = handleItem->text();
-                bool ok;
-                HWND handle = reinterpret_cast<HWND>(handleText.toULongLong(&ok, 16));
-                if (ok) {
-                    selectedHandles.insert(handle);
+            QTableWidgetItem* pidItem = table->item(row, 3);
+            if (handleItem && pidItem) {
+                bool handleOk = false;
+                bool pidOk = false;
+                quintptr handle = handleItem->text().toULongLong(&handleOk, 16);
+                DWORD pid = pidItem->text().toULong(&pidOk);
+                if (handleOk && pidOk && handle && pid) {
+                    selectedHandles.insert(qMakePair(handle, pid));
                 }
             }
         }
@@ -729,7 +793,7 @@ QSet<DWORD> MainWindow::getSelectedProcessPIDs() const {
     return selectedPIDs;
 }
 
-void MainWindow::restoreWindowSelection(const QSet<HWND>& selectedHandles) {
+void MainWindow::restoreWindowSelection(const QSet<QPair<quintptr, DWORD>>& selectedHandles) {
     if (selectedHandles.isEmpty()) {
         return;
     }
@@ -741,11 +805,13 @@ void MainWindow::restoreWindowSelection(const QSet<HWND>& selectedHandles) {
     for (int row = 0; row < table->rowCount(); ++row) {
         // Handle is in column 2
         QTableWidgetItem* handleItem = table->item(row, 2);
-        if (handleItem) {
-            QString handleText = handleItem->text();
-            bool ok;
-            HWND handle = reinterpret_cast<HWND>(handleText.toULongLong(&ok, 16));
-            if (ok && selectedHandles.contains(handle)) {
+        QTableWidgetItem* pidItem = table->item(row, 3);
+        if (handleItem && pidItem) {
+            bool handleOk = false;
+            bool pidOk = false;
+            quintptr handle = handleItem->text().toULongLong(&handleOk, 16);
+            DWORD pid = pidItem->text().toULong(&pidOk);
+            if (handleOk && pidOk && selectedHandles.contains(qMakePair(handle, pid))) {
                 selectionModel->select(
                     table->model()->index(row, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows
                 );
@@ -788,10 +854,6 @@ MainWindow::SortState MainWindow::captureSortState(const QTableWidget* table) co
     return sortState;
 }
 
-void MainWindow::temporarilyDisableSorting(QTableWidget* table) const {
-    table->setSortingEnabled(false);
-}
-
 void MainWindow::restoreSortState(QTableWidget* table, const SortState& sortState) const {
     if (sortState.wasEnabled) {
         table->setSortingEnabled(true);
@@ -814,20 +876,16 @@ QList<ProcessInfo> MainWindow::getRunningProcesses() {
 
     if (Process32First(hSnapshot, &pe32)) {
         do {
-            // Skip system processes and current process
             if (pe32.th32ProcessID <= 4) {
                 continue;
             }
 
-            // Get the main window handle for this process
-            HWND mainWindow = ProcUtils::getProcessMainWindowHandle(pe32.th32ProcessID);
             ProcessInfo info;
             info.pid = pe32.th32ProcessID;
             info.processName = QString::fromWCharArray(pe32.szExeFile);
             info.executablePath = ProcUtils::getProcessExecutablePath(pe32.th32ProcessID);
             info.architecture = ProcUtils::getProcessArchitecture(pe32.th32ProcessID);
             info.icon = getProcessIcon(info.executablePath);
-            info.windowHandle = mainWindow;
 
             // Only add if we have valid basic information
             if (info.pid > 0 && !info.processName.isEmpty()) {
@@ -883,7 +941,6 @@ BOOL CALLBACK MainWindow::EnumWindowsCallback(HWND hwnd, LPARAM lParam) {
     DWORD pid;
     GetWindowThreadProcessId(hwnd, &pid);
 
-    // Skip system processes and the current process
     if (pid <= 4) {
         return TRUE;
     }
@@ -930,36 +987,6 @@ void MainWindow::setRowBackgroundColor(QTableWidget* table, int row, const QColo
             } else {
                 // Clear the background by using the table's default palette
                 item->setData(Qt::BackgroundRole, QVariant());
-            }
-        }
-    }
-}
-
-void MainWindow::updateRowColors() {
-    if (!isWindowsTabActive()) {
-        // Only applies to windows table
-        return;
-    }
-
-    QTableWidget* table = ui->windowsTableWidget;
-
-    for (int row = 0; row < table->rowCount(); ++row) {
-        // Handle is in column 2
-        QTableWidgetItem* handleItem = table->item(row, 2);
-        if (handleItem) {
-            QString handleText = handleItem->text();
-            bool ok;
-            HWND windowHandle = reinterpret_cast<HWND>(handleText.toULongLong(&ok, 16));
-            if (ok) {
-                DWORD affinity = 0;
-                if (GetWindowDisplayAffinity(windowHandle, &affinity)) {
-                    if (affinity == WDA_EXCLUDEFROMCAPTURE) {
-                        setRowBackgroundColor(table, row, kHiddenWindowBackgroundColor);
-                    } else {
-                        // Clear background
-                        setRowBackgroundColor(table, row, QColor());
-                    }
-                }
             }
         }
     }
@@ -1045,7 +1072,9 @@ void MainWindow::filterWindowsTable(const QString& filterText) {
 
         // Check window display affinity and set purple background if excluded from capture
         DWORD affinity = 0;
-        if (GetWindowDisplayAffinity(window.windowHandle, &affinity)) {
+        DWORD currentPid = 0;
+        if (IsWindow(window.windowHandle) && GetWindowThreadProcessId(window.windowHandle, &currentPid) &&
+            currentPid == window.processId && GetWindowDisplayAffinity(window.windowHandle, &affinity)) {
             if (affinity == WDA_EXCLUDEFROMCAPTURE) {
                 setRowBackgroundColor(table, i, kHiddenWindowBackgroundColor);
             }

@@ -1,16 +1,22 @@
 #pragma once
 
 #include <comdef.h>
+#include <tlhelp32.h>
 #include <wbemidl.h>
 #include <windows.h>
 
+#include <QDeadlineTimer>
+#include <QHash>
 #include <QMutex>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QThread>
+#include <QTimer>
 
-// Forward declarations
+#include <atomic>
+#include <memory>
+
 class WmiEventSink;
 class WmiWorkerThread;
 
@@ -21,15 +27,12 @@ class Autohider : public QObject {
     explicit Autohider(QObject* parent = nullptr);
     ~Autohider();
 
-    // Control methods
     void start();
     void stop();
     bool isRunning() const;
 
-    // Process hiding methods
     void hideExistingProcesses();
 
-    // Configuration methods
     void setList(const QStringList& list);
     QStringList getList() const;
 
@@ -40,40 +43,67 @@ class Autohider : public QObject {
     void notificationRequested(const QString& title, const QString& message);
 
    private slots:
-    void onProcessCreated(DWORD processId, const QString& processName, const QString& executablePath);
-    void onWmiError(const QString& errorMessage);
+    void
+    onProcessCreated(quint64 generation, DWORD processId, const QString& processName, const QString& executablePath);
+    void onWmiError(quint64 generation, const QString& errorMessage);
+    void checkPendingWindows();
+    void scanExistingProcesses();
+    void onWorkerFinished(quint64 generation);
 
    private:
-    // Core functionality
+    struct ProcessIdentity {
+        explicit ProcessIdentity(HANDLE value) : handle(value) {}
+        ~ProcessIdentity() { CloseHandle(handle); }
+
+        ProcessIdentity(const ProcessIdentity&) = delete;
+        ProcessIdentity& operator=(const ProcessIdentity&) = delete;
+
+        HANDLE handle;
+    };
+
+    struct PendingProcess {
+        QString name;
+        QString path;
+        QDeadlineTimer deadline;
+        bool existing;
+        std::shared_ptr<ProcessIdentity> identity;
+    };
+
+    struct HideJob {
+        QString path;
+        std::atomic_bool canceled{false};
+    };
+
     bool shouldProcessBeHidden(const QString& executablePath) const;
-    bool processHasWindows(DWORD processId) const;
-    bool hideProcessWindows(DWORD processId, QString* errorMessage = nullptr);
-    QString getProcessName(const QString& executablePath) const;
-
-    // Utility methods
-    bool isProcessNameInList(const QString& processName) const;
-    bool isFullPathInList(const QString& fullPath) const;
-    QString normalizePath(const QString& path) const;
-
-    // Helper methods for hideExistingProcesses (to avoid mutex deadlock)
     bool shouldProcessBeHiddenFromList(const QString& executablePath, const QStringList& list) const;
     bool isProcessNameInListFromList(const QString& processName, const QStringList& list) const;
     bool isFullPathInListFromList(const QString& fullPath, const QStringList& list) const;
+    bool processHasWindows(DWORD processId) const;
+    QString getProcessName(const QString& executablePath) const;
+    QString normalizePath(const QString& path) const;
+    void queueWindowCheck(DWORD processId, const QString& processName, const QString& path, bool existing);
+    void hideMatchingProcess(DWORD processId, const PendingProcess& process);
+    void closeExistingSnapshot();
+    void setRunning(bool running);
 
-    // Member variables
     WmiWorkerThread* m_workerThread;
     QStringList m_list;
     bool m_isRunning;
+    bool m_restartRequested = false;
     mutable QMutex m_mutex;
+    QHash<DWORD, PendingProcess> m_pendingProcesses;
+    QHash<DWORD, std::shared_ptr<HideJob>> m_queuedHides;
+    QTimer m_windowTimer;
+    QTimer m_existingTimer;
+    HANDLE m_existingSnapshot = INVALID_HANDLE_VALUE;
+    PROCESSENTRY32 m_existingEntry = {};
+    int m_existingChecked = 0;
+    int m_existingHidden = 0;
 
-    // Constants for window detection retry logic
     static constexpr int kWindowCheckIntervalMs = 100;
-
-    friend class WmiEventSink;
-    friend class WmiWorkerThread;
+    static constexpr int kExistingScanBatchSize = 8;
 };
 
-// Worker thread for WMI operations
 class WmiWorkerThread : public QThread {
     Q_OBJECT
 
@@ -81,54 +111,60 @@ class WmiWorkerThread : public QThread {
     explicit WmiWorkerThread(QObject* parent = nullptr);
     ~WmiWorkerThread();
 
-    void startWatching();
+    bool startWatching(QString* errorMessage);
     void stopWatching();
+    void deleteWhenFinished();
+    quint64 generation() const { return m_generation.load(); }
+    quint64 runGeneration() const { return m_runGeneration; }
 
    signals:
-    void processCreated(DWORD processId, const QString& processName, const QString& executablePath);
-    void wmiError(const QString& errorMessage);
+    void processCreated(quint64 generation, DWORD processId, const QString& processName, const QString& executablePath);
+    void wmiError(quint64 generation, const QString& errorMessage);
+    void watcherReady(quint64 generation);
+    void watcherFinished(quint64 generation);
 
    protected:
     void run() override;
 
    private:
-    bool initializeWmi();
-    void cleanupWmi();
-    bool setupEventSink();
-    void processWmiEvents();
+    bool initializeWmi(quint64 generation);
+    void cleanupWmi(quint64 generation);
+    bool setupEventSink(quint64 generation);
+    void processWmiEvents(quint64 generation);
 
-    // WMI COM objects
     IWbemServices* m_pSvc;
     IWbemLocator* m_pLoc;
     IUnsecuredApartment* m_pUnsecApp;
     IUnknown* m_pStubUnk;
+    IWbemObjectSink* m_pStubSink;
     WmiEventSink* m_pSink;
+    bool m_subscriptionActive = false;
 
-    // Thread control
-    volatile bool m_shouldStop;
+    std::atomic_bool m_shouldStop;
+    std::atomic<quint64> m_generation{0};
+    quint64 m_runGeneration = 0;
     HANDLE m_stopEvent;
 };
 
-// WMI event sink for process creation events
 class WmiEventSink : public IWbemObjectSink {
    public:
-    explicit WmiEventSink(WmiWorkerThread* parent);
+    explicit WmiEventSink(WmiWorkerThread* parent, quint64 generation);
     virtual ~WmiEventSink();
+    void detachParent();
 
-    // IUnknown methods
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
     STDMETHODIMP_(ULONG) AddRef() override;
     STDMETHODIMP_(ULONG) Release() override;
 
-    // IWbemObjectSink methods
     STDMETHODIMP Indicate(LONG lObjectCount, IWbemClassObject** apObjArray) override;
     STDMETHODIMP SetStatus(LONG lFlags, HRESULT hResult, BSTR strParam, IWbemClassObject* pObjParam) override;
 
    private:
     LONG m_refCount;
     WmiWorkerThread* m_parent;
+    QMutex m_parentMutex;
+    quint64 m_generation;
 
-    // Helper methods
     bool extractProcessInfo(IWbemClassObject* pObj, DWORD* processId, QString* processName, QString* executablePath);
     QString bstrToQString(BSTR bstr);
 };

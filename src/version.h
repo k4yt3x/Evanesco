@@ -2,4 +2,4 @@
 
 #include <QString>
 
-const QString kVersion = "1.4.0";
+const QString kVersion = "2.0.0";

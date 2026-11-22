@@ -1,7 +1,22 @@
 #include "settings.h"
 
-#include <QApplication>
+#include <cmath>
+
+#include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
+#include <QFileInfo>
+
+namespace {
+bool validRefreshInterval(double seconds) {
+    return std::isfinite(seconds) && seconds >= Settings::kMinRefreshIntervalSeconds &&
+           seconds <= Settings::kMaxRefreshIntervalSeconds;
+}
+
+bool validWindowWait(int milliseconds) {
+    return milliseconds >= 0 && milliseconds <= Settings::kMaxWindowCreationWaitMs;
+}
+}  // namespace
 
 Settings* Settings::m_instance = nullptr;
 
@@ -46,11 +61,23 @@ void Settings::setAutoRefresh(bool enabled) {
 }
 
 double Settings::refreshInterval() const {
-    return m_settings->value("general/refreshInterval", kDefaultRefreshInterval).toDouble();
+    bool valid = false;
+    double value = m_settings->value("general/refreshInterval", kDefaultRefreshInterval).toDouble(&valid);
+    if (!valid || !validRefreshInterval(value)) {
+        qWarning() << "Invalid refresh interval in preferences; using default";
+        return kDefaultRefreshInterval;
+    }
+    return value;
 }
 
 void Settings::setRefreshInterval(double interval) {
-    if (refreshInterval() != interval) {
+    if (!validRefreshInterval(interval)) {
+        qWarning() << "Refusing invalid refresh interval:" << interval;
+        return;
+    }
+    bool valid = false;
+    double configured = m_settings->value("general/refreshInterval", kDefaultRefreshInterval).toDouble(&valid);
+    if (!valid || !validRefreshInterval(configured) || configured != interval) {
         m_settings->setValue("general/refreshInterval", interval);
         emit refreshIntervalChanged(interval);
     }
@@ -171,11 +198,24 @@ void Settings::setAutohideNotify(bool enabled) {
 }
 
 int Settings::maxWindowCreationWaitMs() const {
-    return m_settings->value("autohide/maxWindowCreationWaitMs", kDefaultMaxWindowCreationWaitMs).toInt();
+    bool valid = false;
+    int value = m_settings->value("autohide/maxWindowCreationWaitMs", kDefaultMaxWindowCreationWaitMs).toInt(&valid);
+    if (!valid || !validWindowWait(value)) {
+        qWarning() << "Invalid window wait time in preferences; using default";
+        return kDefaultMaxWindowCreationWaitMs;
+    }
+    return value;
 }
 
 void Settings::setMaxWindowCreationWaitMs(int waitMs) {
-    if (maxWindowCreationWaitMs() != waitMs) {
+    if (!validWindowWait(waitMs)) {
+        qWarning() << "Refusing invalid window wait time:" << waitMs;
+        return;
+    }
+    bool valid = false;
+    int configured =
+        m_settings->value("autohide/maxWindowCreationWaitMs", kDefaultMaxWindowCreationWaitMs).toInt(&valid);
+    if (!valid || !validWindowWait(configured) || configured != waitMs) {
         m_settings->setValue("autohide/maxWindowCreationWaitMs", waitMs);
         emit maxWindowCreationWaitMsChanged(waitMs);
     }

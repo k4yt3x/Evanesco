@@ -1,246 +1,180 @@
-#include <cstdint>
-#include <string>
-#include <vector>
-
-#ifdef _DEBUG
-#include <fcntl.h>
-#include <io.h>
-#include <iostream>
-#endif
-
-// clang-format off
 #include <windows.h>
-#include <tlhelp32.h>
-// clang-format on
 
-#include "hashutils.h"
+#include <cwchar>
+
 #include "ipcutils.h"
 
-struct WindowEnumData {
-    std::vector<DWORD> processIds;
-    DWORD hiddenCount;
-    DWORD operation;
-    bool hideTaskbarIcon;
-};
+namespace {
+HMODULE g_module = nullptr;
+constexpr wchar_t kOriginalAffinity[] = L"Evanesco.OriginalAffinity.v1";
+constexpr wchar_t kOriginalToolWindow[] = L"Evanesco.OriginalToolWindow.v1";
 
-std::vector<DWORD> GetProcessAndChildren(DWORD parentProcessId) {
-    std::vector<DWORD> processIds;
-    processIds.push_back(parentProcessId);
-
-    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnapshot == INVALID_HANDLE_VALUE) {
-#ifdef _DEBUG
-        std::cout << "Failed to create process snapshot" << std::endl;
-#endif
-        return processIds;
-    }
-
-    PROCESSENTRY32 pe32;
-    pe32.dwSize = sizeof(PROCESSENTRY32);
-
-    if (Process32First(hSnapshot, &pe32)) {
-        do {
-            if (pe32.th32ParentProcessID == parentProcessId) {
-                processIds.push_back(pe32.th32ProcessID);
-#ifdef _DEBUG
-                std::cout << "Found child process: " << pe32.th32ProcessID << " (" << pe32.szExeFile << ")"
-                          << std::endl;
-#endif
-                // Recursively get children of this child process
-                std::vector<DWORD> childProcessIds = GetProcessAndChildren(pe32.th32ProcessID);
-                for (size_t i = 1; i < childProcessIds.size(); ++i) {
-                    processIds.push_back(childProcessIds[i]);
-                }
-            }
-        } while (Process32Next(hSnapshot, &pe32));
-    }
-
-    CloseHandle(hSnapshot);
-
-#ifdef _DEBUG
-    std::cout << "Total processes to process windows for: " << processIds.size() << std::endl;
-    for (DWORD pid : processIds) {
-        std::cout << "  Process ID: " << pid << std::endl;
-    }
-#endif
-
-    return processIds;
+HANDLE encodeValue(DWORD value) {
+    return reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(value) + 1);
 }
 
-BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
-    WindowEnumData* data = reinterpret_cast<WindowEnumData*>(lParam);
+DWORD decodeValue(HANDLE value) {
+    return static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(value) - 1);
+}
 
-    DWORD windowProcessId;
-    GetWindowThreadProcessId(hwnd, &windowProcessId);
-
-    // Check if this window belongs to any of our target processes
-    for (DWORD pid : data->processIds) {
-        if (windowProcessId == pid) {
-            // Skip invisible windows
-            if (!IsWindowVisible(hwnd)) {
-#ifdef _DEBUG
-                char windowTitle[256];
-                GetWindowTextA(hwnd, windowTitle, sizeof(windowTitle));
-                std::cout << "Skipping invisible window: " << windowTitle << " (PID: " << windowProcessId
-                          << ", HWND: " << hwnd << ")" << std::endl;
-#endif
-                break;
-            }
-
-            // Get window title for debug output
-#ifdef _DEBUG
-            char windowTitle[256];
-            GetWindowTextA(hwnd, windowTitle, sizeof(windowTitle));
-            std::cout << "Processing window: " << windowTitle << " (PID: " << windowProcessId << ", HWND: " << hwnd
-                      << ")";
-#endif
-
-            // Determine operation based on flags
-            DWORD affinity = (data->operation == IpcUtils::kOperationHide) ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
-
-            if (SetWindowDisplayAffinity(hwnd, affinity)) {
-                data->hiddenCount++;
-#ifdef _DEBUG
-                std::cout << " - " << (data->operation == IpcUtils::kOperationHide ? "HIDDEN" : "UNHIDDEN")
-                          << std::endl;
-#endif
-
-                // Handle taskbar icon hiding if flag is set
-                if (data->hideTaskbarIcon) {
-                    LONG_PTR exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
-                    if (data->operation == IpcUtils::kOperationHide) {
-                        // Hide taskbar icon by setting WS_EX_TOOLWINDOW
-                        SetWindowLongPtr(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW);
-                    } else {
-                        // Show taskbar icon by removing WS_EX_TOOLWINDOW
-                        SetWindowLongPtr(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_TOOLWINDOW);
-                    }
-#ifdef _DEBUG
-                    std::cout << "  (Taskbar icon "
-                              << (data->operation == IpcUtils::kOperationHide ? "hidden" : "shown") << ")" << std::endl;
-#endif
-                }
-            } else {
-#ifdef _DEBUG
-                std::cout << " - FAILED (Error: " << GetLastError() << ")" << std::endl;
-#endif
-            }
-            break;
-        }
+bool changeWindow(HWND hwnd, IpcUtils::OperationParams* params) {
+    DWORD owner = 0;
+    if (!IsWindow(hwnd) || !GetWindowThreadProcessId(hwnd, &owner) || owner != GetCurrentProcessId() ||
+        GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        params->errorCode = ERROR_INVALID_WINDOW_HANDLE;
+        return false;
     }
 
-    // Continue enumeration
+    if (params->operation == IpcUtils::Operation::Hide) {
+        HANDLE savedAffinity = GetPropW(hwnd, kOriginalAffinity);
+        bool savedNow = false;
+        if (!savedAffinity) {
+            DWORD affinity = 0;
+            if (!GetWindowDisplayAffinity(hwnd, &affinity)) {
+                params->errorCode = GetLastError();
+                return false;
+            }
+            if (!SetPropW(hwnd, kOriginalAffinity, encodeValue(affinity))) {
+                params->errorCode = GetLastError();
+                return false;
+            }
+            savedNow = true;
+        }
+        if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+            params->errorCode = GetLastError();
+            if (savedNow) {
+                RemovePropW(hwnd, kOriginalAffinity);
+            }
+            return false;
+        }
+
+        if (params->hideTaskbarIcon) {
+            SetLastError(ERROR_SUCCESS);
+            LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!style && GetLastError() != ERROR_SUCCESS) {
+                params->errorCode = GetLastError();
+                return false;
+            }
+            if (!GetPropW(hwnd, kOriginalToolWindow) &&
+                !SetPropW(hwnd, kOriginalToolWindow, encodeValue((style & WS_EX_TOOLWINDOW) != 0))) {
+                params->errorCode = GetLastError();
+                return false;
+            }
+            SetLastError(ERROR_SUCCESS);
+            if (!SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW) && GetLastError() != ERROR_SUCCESS) {
+                params->errorCode = GetLastError();
+                return false;
+            }
+        }
+    } else {
+        HANDLE savedAffinity = GetPropW(hwnd, kOriginalAffinity);
+        DWORD restoreAffinity = savedAffinity ? decodeValue(savedAffinity) : WDA_NONE;
+        if (!SetWindowDisplayAffinity(hwnd, restoreAffinity)) {
+            params->errorCode = GetLastError();
+            return false;
+        }
+        HANDLE savedStyle = GetPropW(hwnd, kOriginalToolWindow);
+        if (savedStyle) {
+            SetLastError(ERROR_SUCCESS);
+            LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!style && GetLastError() != ERROR_SUCCESS) {
+                params->errorCode = GetLastError();
+                return false;
+            }
+            LONG_PTR originalStyle = decodeValue(savedStyle) ? (style | WS_EX_TOOLWINDOW) : (style & ~WS_EX_TOOLWINDOW);
+            SetLastError(ERROR_SUCCESS);
+            if (!SetWindowLongPtrW(hwnd, GWL_EXSTYLE, originalStyle) && GetLastError() != ERROR_SUCCESS) {
+                params->errorCode = GetLastError();
+                return false;
+            }
+            RemovePropW(hwnd, kOriginalToolWindow);
+        }
+        if (savedAffinity) {
+            RemovePropW(hwnd, kOriginalAffinity);
+        }
+    }
+    return true;
+}
+
+BOOL CALLBACK visitWindow(HWND hwnd, LPARAM context) {
+    auto* params = reinterpret_cast<IpcUtils::OperationParams*>(context);
+    DWORD owner = 0;
+    GetWindowThreadProcessId(hwnd, &owner);
+    if (owner != params->processId || GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return TRUE;
+    }
+
+    if (changeWindow(hwnd, params)) {
+        ++params->succeeded;
+    } else {
+        ++params->failed;
+    }
     return TRUE;
 }
 
-DWORD PerformWindowOperation(uint32_t operation, bool hideTaskbarIcon) {
-    DWORD currentProcessId = GetCurrentProcessId();
+void runRequest(IpcUtils::OperationParams* params) {
+    if (params->target == IpcUtils::Target::Window) {
+        HWND hwnd = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(params->windowHandle));
+        if (changeWindow(hwnd, params)) {
+            ++params->succeeded;
+        } else {
+            ++params->failed;
+        }
+    } else if (params->target == IpcUtils::Target::Process) {
+        if (!EnumWindows(visitWindow, reinterpret_cast<LPARAM>(params))) {
+            params->errorCode = GetLastError();
+            ++params->failed;
+        }
+        if (params->succeeded == 0 && params->failed == 0) {
+            params->errorCode = ERROR_NOT_FOUND;
+        }
+    } else {
+        params->errorCode = ERROR_INVALID_PARAMETER;
+    }
+}
+}  // namespace
 
-#ifdef _DEBUG
-    std::cout << "Operation: " << (operation == IpcUtils::kOperationHide ? "HIDE" : "UNHIDE") << std::endl;
-    std::cout << "HideTaskbarIcon: " << (hideTaskbarIcon ? "YES" : "NO") << std::endl;
-#endif
+extern "C" __declspec(dllexport) DWORD WINAPI InvisibilisExecute(void* data) {
+    auto* params = static_cast<IpcUtils::OperationParams*>(data);
+    if (params && params->version == IpcUtils::kProtocolVersion && params->processId == GetCurrentProcessId() &&
+        (params->operation == IpcUtils::Operation::Hide || params->operation == IpcUtils::Operation::Unhide)) {
+        params->succeeded = 0;
+        params->failed = 0;
+        params->errorCode = ERROR_SUCCESS;
+        wchar_t mutexName[64];
+        if (swprintf_s(mutexName, _countof(mutexName), L"Local\\Evanesco.Operation.%lu", params->processId) < 0) {
+            params->errorCode = ERROR_INVALID_PARAMETER;
+            ++params->failed;
+        } else {
+            HANDLE mutex = CreateMutexW(nullptr, FALSE, mutexName);
+            if (!mutex) {
+                params->errorCode = GetLastError();
+                ++params->failed;
+            } else {
+                DWORD waitResult = WaitForSingleObject(mutex, 15000);
+                if (waitResult == WAIT_OBJECT_0 || waitResult == WAIT_ABANDONED) {
+                    runRequest(params);
+                    if (!ReleaseMutex(mutex)) {
+                        params->errorCode = GetLastError();
+                        ++params->failed;
+                    }
+                } else {
+                    params->errorCode = waitResult == WAIT_TIMEOUT ? WAIT_TIMEOUT : GetLastError();
+                    ++params->failed;
+                }
+                CloseHandle(mutex);
+            }
+        }
+    }
 
-    WindowEnumData enumData;
-    enumData.processIds = GetProcessAndChildren(currentProcessId);
-    enumData.hiddenCount = 0;
-    enumData.operation = operation;
-    enumData.hideTaskbarIcon = hideTaskbarIcon;
-
-    // Enumerate all top-level windows
-    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(&enumData));
-
-#ifdef _DEBUG
-    std::cout << "Total windows processed: " << enumData.hiddenCount << std::endl;
-#endif
-
-    return enumData.hiddenCount;
+    FreeLibraryAndExitThread(g_module, 0);
+    return 0;
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
-    switch (ul_reason_for_call) {
-        case DLL_PROCESS_ATTACH: {
-#ifdef _DEBUG
-            if (AllocConsole()) {
-                freopen_s(reinterpret_cast<FILE**>(stdout), "CONOUT$", "w", stdout);
-                freopen_s(reinterpret_cast<FILE**>(stderr), "CONOUT$", "w", stderr);
-            }
-            std::cout << "Invisibilis DLL loaded" << std::endl;
-#endif
-
-            DisableThreadLibraryCalls(hModule);
-
-            DWORD currentPid = GetCurrentProcessId();
-            std::string mappingName = HashUtils::generateMappingName(currentPid);
-
-#ifdef _DEBUG
-            std::cout << "Looking for shared memory: " << mappingName << std::endl;
-#endif
-
-            HANDLE hMapFile = OpenFileMappingA(FILE_MAP_READ, FALSE, mappingName.c_str());
-            if (!hMapFile) {
-#ifdef _DEBUG
-                std::cout << "Failed to open shared memory mapping (Error: " << GetLastError() << ")" << std::endl;
-#endif
-                return FALSE;
-            }
-
-            IpcUtils::OperationParams* params = static_cast<IpcUtils::OperationParams*>(
-                MapViewOfFile(hMapFile, FILE_MAP_READ, 0, 0, sizeof(IpcUtils::OperationParams))
-            );
-
-            DWORD hiddenCount = 0;
-            if (params) {
-                // Extract operation and hideTaskbarIcon flag using bitwise operations
-                uint32_t operation = IpcUtils::getOperationType(params->flags);
-                bool hideTaskbarIcon = IpcUtils::getHideTaskbarIconFlag(params->flags);
-
-                hiddenCount = PerformWindowOperation(operation, hideTaskbarIcon);
-
-                UnmapViewOfFile(params);
-            } else {
-#ifdef _DEBUG
-                std::cout << "Failed to map view of file (Error: " << GetLastError() << ")" << std::endl;
-#endif
-            }
-
-            CloseHandle(hMapFile);
-
-#ifdef _DEBUG
-            std::cout << "Successfully processed " << hiddenCount << " windows" << std::endl;
-            std::cout << "Creating detached thread to unload DLL" << std::endl;
-#endif
-
-            // Self-unload the DLL in a detached thread
-            HANDLE hThread = CreateThread(
-                nullptr,
-                0,
-                [](LPVOID lpParam) -> DWORD {
-                    HMODULE hModule = static_cast<HMODULE>(lpParam);
-                    FreeLibraryAndExitThread(hModule, 0);
-                },
-                hModule,
-                0,
-                nullptr
-            );
-
-            if (hThread) {
-                CloseHandle(hThread);
-            }
-
-            return hiddenCount > 0;
-        }
-
-        case DLL_THREAD_ATTACH:
-        case DLL_THREAD_DETACH:
-            break;
-
-        case DLL_PROCESS_DETACH:
-#ifdef _DEBUG
-            std::cout << "Invisibilis DLL unloading" << std::endl;
-            FreeConsole();
-#endif
-            break;
+BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module = module;
+        DisableThreadLibraryCalls(module);
     }
     return TRUE;
 }
