@@ -6,7 +6,9 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QLocale>
 #include <QTextStream>
+#include <QTranslator>
 
 #include "settings.h"
 #include "version.h"
@@ -77,6 +79,12 @@ int main(int argc, char* argv[]) {
     if (argc == 1) {
         QApplication gui(argc, argv);
         configureApplication(gui);
+        // The .qm files built from translations/ are embedded under :/i18n.
+        QTranslator translator;
+        if (QLocale().language() == QLocale::Chinese &&
+            translator.load(QLocale(QLocale::Chinese, QLocale::China), "evanesco", "_", ":/i18n")) {
+            gui.installTranslator(&translator);
+        }
         MainWindow window;
         window.show();
         return gui.exec();

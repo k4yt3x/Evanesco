@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Simplified Chinese (`zh_CN`) interface translation, installed automatically
+  when the system language is Chinese.
+
 ## [2.0.0] - 2026-12-04
 
 ### Added

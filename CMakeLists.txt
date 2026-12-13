@@ -12,7 +12,7 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Concurrent Widgets)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Concurrent Widgets LinguistTools)
 qt_standard_project_setup()
 
 qt_add_executable(Evanesco
@@ -45,6 +45,10 @@ qt_add_executable(Evanesco
 )
 
 qt_add_resources(Evanesco "resources" PREFIX "/" FILES resources/evanesco.ico)
+
+# Build translations/evanesco_<locale>.qm and embed them under :/i18n for
+# QTranslator at start-up.
+qt_add_translations(Evanesco TS_FILES translations/evanesco_zh_CN.ts)
 
 target_compile_options(Evanesco PRIVATE $<$<CONFIG:Release>:-Os>)
 target_link_options(Evanesco PRIVATE $<$<CONFIG:Release>:-s>)
